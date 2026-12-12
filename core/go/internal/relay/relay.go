@@ -16,142 +16,270 @@ const bufSize = 32 << 10
 
 var bufPool = sync.Pool{New: func() any { b := make([]byte, bufSize); return &b }}
 
+// ErrHalfCloseIdle — одна сторона закончила передачу, а вторая слишком долго молчит.
+var ErrHalfCloseIdle = errors.New("idle after half-close")
+
+// Стороны соединения для журнала.
+const (
+	SideApp    = "app"
+	SideServer = "server"
+)
+
 type closeWriter interface{ CloseWrite() error }
+
+// Aborter — соединение, которое умеет оборваться сбросом (RST), а не FIN.
+type Aborter interface{ Abort() }
+
+// Abort обрывает соединение так, чтобы другая сторона сразу узнала об ошибке.
+func Abort(c net.Conn) {
+	switch v := c.(type) {
+	case Aborter:
+		v.Abort()
+	case *net.TCPConn:
+		v.SetLinger(0)
+		v.Close()
+	default:
+		c.Close()
+	}
+}
+
+// Flow — активность одного соединения; её читает журнал, а позже —
+// детектор зависших соединений модуля обхода.
+type Flow struct {
+	Up, Down         atomic.Int64 // байт приложение → сервер и обратно
+	LastUp, LastDown atomic.Int64 // UnixNano последней передачи в каждую сторону
+}
+
+// LastActivity — время последней передачи в любую сторону.
+func (f *Flow) LastActivity() time.Time {
+	return time.Unix(0, max(f.LastUp.Load(), f.LastDown.Load()))
+}
+
+// Opts — куда считать байты и как долго ждать после полузакрытия.
+type Opts struct {
+	Flow          *Flow           // может быть nil
+	Up, Down      []*atomic.Int64 // общие счётчики (всего, по маршруту)
+	HalfCloseIdle time.Duration   // 0 — не ограничивать
+}
 
 // Result — итог пересылки для журнала.
 type Result struct {
-	Up, Down int64 // байт приложение → сеть и обратно
-	Err      error // первая «настоящая» ошибка (не EOF и не закрытие)
+	Up, Down int64
+	Err      error  // первая настоящая ошибка (не EOF и не наше закрытие)
+	ErrSide  string // SideApp или SideServer: на чьей стороне ошибка
+	FirstEOF string // кто первым закончил передачу штатно
+}
+
+type direction struct {
+	name     string // сторона-источник
+	last     *atomic.Int64
+	bytes    *atomic.Int64
+	counters []*atomic.Int64
 }
 
 // TCP копирует данные в обе стороны до конца обоих направлений.
-// Конец одного направления передаётся дальше полузакрытием (CloseWrite),
-// ошибка в любом направлении закрывает оба соединения. Счётчики up/down
-// увеличиваются по мере передачи, чтобы UI видел скорость.
-func TCP(client, remote net.Conn, up, down *atomic.Int64) Result {
-	var (
-		res     Result
-		errOnce sync.Once
-		wg      sync.WaitGroup
-	)
-	fail := func(err error) {
-		errOnce.Do(func() {
-			res.Err = err
-			client.Close()
-			remote.Close()
-		})
+//
+//   - Конец передачи одной стороны (EOF) передаётся второй полузакрытием (CloseWrite).
+//   - Ошибка на одной стороне обрывает вторую сбросом (RST): приложение сразу
+//     видит обрыв, как если бы сервер сбросил соединение напрямую.
+//   - После полузакрытия соединение закрывается, если оставшаяся сторона молчит
+//     дольше HalfCloseIdle.
+func TCP(client, remote net.Conn, o Opts) Result {
+	flow := o.Flow
+	if flow == nil {
+		flow = &Flow{}
 	}
-	pipe := func(dst, src net.Conn, total *int64, counter *atomic.Int64) {
-		defer wg.Done()
-		n, err := copyCounting(dst, src, counter)
-		*total = n
-		if err != nil {
-			fail(err)
+	now := time.Now().UnixNano()
+	flow.LastUp.Store(now)
+	flow.LastDown.Store(now)
+
+	var (
+		res      Result
+		mu       sync.Mutex
+		failed   bool
+		wg       sync.WaitGroup
+		done     = make(chan struct{})
+		eofOnce  sync.Once
+		watchdog sync.Once
+	)
+	conns := map[string]net.Conn{SideApp: client, SideServer: remote}
+	other := map[string]string{SideApp: SideServer, SideServer: SideApp}
+
+	// fail фиксирует первую ошибку: сторона side закрывается, другая обрывается.
+	fail := func(side string, err error) {
+		mu.Lock()
+		if failed {
+			mu.Unlock()
 			return
 		}
-		// src закончил передачу: сообщаем об этом второй стороне.
-		if cw, ok := dst.(closeWriter); ok {
-			if cw.CloseWrite() == nil {
+		failed = true
+		res.Err, res.ErrSide = err, side
+		mu.Unlock()
+		if side == "" {
+			Abort(client)
+			Abort(remote)
+			return
+		}
+		Abort(conns[other[side]])
+		conns[side].Close()
+	}
+
+	startWatchdog := func() {
+		if o.HalfCloseIdle <= 0 {
+			return
+		}
+		watchdog.Do(func() {
+			go func() {
+				tick := max(o.HalfCloseIdle/4, 100*time.Millisecond)
+				t := time.NewTicker(tick)
+				defer t.Stop()
+				for {
+					select {
+					case <-done:
+						return
+					case <-t.C:
+						if time.Since(flow.LastActivity()) > o.HalfCloseIdle {
+							fail("", ErrHalfCloseIdle)
+							return
+						}
+					}
+				}
+			}()
+		})
+	}
+
+	pipe := func(d direction, dst, src net.Conn, dstSide string) {
+		defer wg.Done()
+		rerr, werr := copyCounting(dst, src, d)
+		switch {
+		case rerr != nil:
+			fail(d.name, rerr) // источник сломался
+		case werr != nil:
+			fail(dstSide, werr) // получатель сломался
+		default:
+			// Источник штатно закончил передачу.
+			eofOnce.Do(func() { res.FirstEOF = d.name })
+			if cw, ok := dst.(closeWriter); ok && cw.CloseWrite() == nil {
+				startWatchdog()
 				return
 			}
+			fail("", nil)
 		}
-		fail(nil)
 	}
+
 	wg.Add(2)
-	go pipe(remote, client, &res.Up, up)
-	go pipe(client, remote, &res.Down, down)
+	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up}, remote, client, SideServer)
+	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down}, client, remote, SideApp)
 	wg.Wait()
+	mu.Lock()
+	failed = true // сторож больше ничего не меняет
+	out := res
+	mu.Unlock()
+	close(done)
 	client.Close()
 	remote.Close()
-	if isClosedErr(res.Err) {
-		res.Err = nil
+
+	out.Up, out.Down = flow.Up.Load(), flow.Down.Load()
+	if out.Err != nil && isClosedErr(out.Err) {
+		out.Err, out.ErrSide = nil, ""
 	}
-	return res
+	return out
 }
 
-func copyCounting(dst io.Writer, src io.Reader, counter *atomic.Int64) (int64, error) {
+// copyCounting копирует src → dst; rerr — ошибка чтения (кроме EOF), werr — записи.
+func copyCounting(dst io.Writer, src io.Reader, d direction) (rerr, werr error) {
 	bp := bufPool.Get().(*[]byte)
 	defer bufPool.Put(bp)
 	buf := *bp
-	var total int64
 	for {
-		n, rerr := src.Read(buf)
+		n, err := src.Read(buf)
 		if n > 0 {
-			w, werr := dst.Write(buf[:n])
-			total += int64(w)
-			if counter != nil {
-				counter.Add(int64(w))
+			d.last.Store(time.Now().UnixNano())
+			w, e := dst.Write(buf[:n])
+			if w > 0 {
+				d.bytes.Add(int64(w))
+				for _, c := range d.counters {
+					c.Add(int64(w))
+				}
 			}
-			if werr != nil {
-				return total, werr
+			if e != nil {
+				return nil, e
 			}
 		}
-		if rerr != nil {
-			if rerr == io.EOF {
-				return total, nil
+		if err != nil {
+			if err == io.EOF {
+				return nil, nil
 			}
-			return total, rerr
+			return err, nil
 		}
 	}
 }
 
 // UDP пересылает датаграммы между двумя «подключёнными» UDP-соединениями,
 // пока обе стороны молчат не дольше idle. Затем закрывает оба.
-func UDP(client, remote net.Conn, idle time.Duration, up, down *atomic.Int64) Result {
+func UDP(client, remote net.Conn, idle time.Duration, o Opts) Result {
+	flow := o.Flow
+	if flow == nil {
+		flow = &Flow{}
+	}
+	now := time.Now().UnixNano()
+	flow.LastUp.Store(now)
+	flow.LastDown.Store(now)
+
 	var (
 		res     Result
-		last    atomic.Int64
 		errOnce sync.Once
 		wg      sync.WaitGroup
 	)
-	last.Store(time.Now().UnixNano())
-	fail := func(err error) {
+	fail := func(side string, err error) {
 		errOnce.Do(func() {
-			res.Err = err
+			res.Err, res.ErrSide = err, side
 			client.Close()
 			remote.Close()
 		})
 	}
-	pipe := func(dst, src net.Conn, total *int64, counter *atomic.Int64) {
+	pipe := func(d direction, dst, src net.Conn, dstSide string) {
 		defer wg.Done()
 		bp := bufPool.Get().(*[]byte)
 		defer bufPool.Put(bp)
 		buf := *bp
 		for {
-			src.SetReadDeadline(time.Unix(0, last.Load()).Add(idle))
+			src.SetReadDeadline(flow.LastActivity().Add(idle))
 			n, err := src.Read(buf)
 			if err != nil {
-				if errors.Is(err, os.ErrDeadlineExceeded) &&
-					time.Since(time.Unix(0, last.Load())) < idle {
-					continue // другая сторона была активна — ждём дальше
-				}
 				if errors.Is(err, os.ErrDeadlineExceeded) {
-					err = nil // простой — нормальное завершение
+					if time.Since(flow.LastActivity()) < idle {
+						continue // другая сторона была активна — ждём дальше
+					}
+					fail("", nil) // простой — нормальное завершение
+					return
 				}
-				fail(err)
+				fail(d.name, err)
 				return
 			}
-			last.Store(time.Now().UnixNano())
+			d.last.Store(time.Now().UnixNano())
 			if _, err := dst.Write(buf[:n]); err != nil {
-				fail(err)
+				fail(dstSide, err)
 				return
 			}
-			*total += int64(n)
-			if counter != nil {
-				counter.Add(int64(n))
+			d.bytes.Add(int64(n))
+			for _, c := range d.counters {
+				c.Add(int64(n))
 			}
 		}
 	}
 	wg.Add(2)
-	go pipe(remote, client, &res.Up, up)
-	go pipe(client, remote, &res.Down, down)
+	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up}, remote, client, SideServer)
+	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down}, client, remote, SideApp)
 	wg.Wait()
-	if isClosedErr(res.Err) {
-		res.Err = nil
+
+	res.Up, res.Down = flow.Up.Load(), flow.Down.Load()
+	if res.Err != nil && isClosedErr(res.Err) {
+		res.Err, res.ErrSide = nil, ""
 	}
 	return res
 }
 
 func isClosedErr(err error) bool {
-	return err == nil || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
 }

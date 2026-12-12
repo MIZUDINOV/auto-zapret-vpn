@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.VpnService
 import androidx.core.content.ContextCompat
 import dev.zvpn.core.CoreStats
+import dev.zvpn.core.NativeCore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,20 +21,30 @@ sealed interface VpnStatus {
 }
 
 /**
+ * Счётчики ядра и скорость за последнюю секунду.
+ * [atNanos] меняется при каждом опросе, поэтому нулевая скорость тоже доходит до UI.
+ */
+data class Traffic(val stats: CoreStats, val downPerSec: Long, val upPerSec: Long, val atNanos: Long)
+
+/**
  * Связь UI с VPN-сервисом внутри одного процесса.
- * UI читает [status], а управляет через [start] и [stop].
+ * UI читает [status] и [traffic], а управляет через [start] и [stop].
  */
 object VpnController {
     private val _status = MutableStateFlow<VpnStatus>(VpnStatus.Stopped)
     val status: StateFlow<VpnStatus> = _status.asStateFlow()
 
-    private val _stats = MutableStateFlow<CoreStats?>(null)
+    private val _traffic = MutableStateFlow<Traffic?>(null)
 
-    /** Счётчики ядра раз в секунду, пока VPN работает; null — ядро не запущено. */
-    val stats: StateFlow<CoreStats?> = _stats.asStateFlow()
+    /** Обновляется раз в секунду, пока VPN работает и кто-то подписан (экран открыт). */
+    val traffic: StateFlow<Traffic?> = _traffic.asStateFlow()
+    internal val trafficSubscribers get() = _traffic.subscriptionCount
 
     private val _mode = MutableStateFlow(VpnMode.AUTO)
     val mode: StateFlow<VpnMode> = _mode.asStateFlow()
+
+    /** Инициализация ядра и журнала; безопасно вызывать много раз. */
+    fun init(context: Context) = NativeCore.init(context.applicationContext)
 
     fun setMode(mode: VpnMode) {
         _mode.value = mode
@@ -62,7 +73,7 @@ object VpnController {
         _status.value = status
     }
 
-    internal fun updateStats(stats: CoreStats?) {
-        _stats.value = stats
+    internal fun updateTraffic(traffic: Traffic?) {
+        _traffic.value = traffic
     }
 }

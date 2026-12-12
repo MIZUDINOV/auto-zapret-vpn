@@ -16,9 +16,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -26,8 +24,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.zvpn.core.CoreStats
 import dev.zvpn.core.NativeCore
+import dev.zvpn.vpn.Traffic
 import dev.zvpn.vpn.VpnController
 import dev.zvpn.vpn.VpnStatus
 
@@ -37,12 +35,13 @@ import dev.zvpn.vpn.VpnStatus
  * внизу импорт WireGuard-конфига, журнал и сведения о ядре.
  */
 @Composable
-fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit) {
+fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: () -> Unit) {
     val status by VpnController.status.collectAsStateWithLifecycle()
     val mode by VpnController.mode.collectAsStateWithLifecycle()
-    val stats by VpnController.stats.collectAsStateWithLifecycle()
+    val traffic by VpnController.traffic.collectAsStateWithLifecycle()
     val coreInfo = remember { NativeCore.version to NativeCore.probeKernel() }
     var modeSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var journalOpen by rememberSaveable { mutableStateOf(false) }
 
     val loading = status is VpnStatus.Starting
     val active = status is VpnStatus.Running || loading
@@ -55,7 +54,7 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit) {
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            StatusCard(status, stats)
+            StatusCard(status, traffic)
 
             // Слайдер и режим опущены ниже центра экрана.
             Spacer(Modifier.weight(1f))
@@ -75,7 +74,7 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit) {
                 OutlinedButton(onClick = {}, enabled = false, modifier = Modifier.weight(1f)) {
                     Text("Импорт WG")
                 }
-                OutlinedButton(onClick = {}, enabled = false, modifier = Modifier.weight(1f)) {
+                OutlinedButton(onClick = { journalOpen = true }, modifier = Modifier.weight(1f)) {
                     Text("Журнал")
                 }
             }
@@ -100,10 +99,13 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit) {
             onDismiss = { modeSheetOpen = false },
         )
     }
+    if (journalOpen) {
+        JournalSheet(onShare = onShareJournal, onDismiss = { journalOpen = false })
+    }
 }
 
 @Composable
-private fun StatusCard(status: VpnStatus, stats: CoreStats?) {
+private fun StatusCard(status: VpnStatus, traffic: Traffic?) {
     val (title, subtitle) = when (status) {
         VpnStatus.Stopped -> "Отключено" to "VPN не активен"
         VpnStatus.Starting -> "Подключение…" to "Запуск ядра"
@@ -122,42 +124,37 @@ private fun StatusCard(status: VpnStatus, stats: CoreStats?) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(title, style = MaterialTheme.typography.headlineMedium)
             Text(subtitle, style = MaterialTheme.typography.bodyMedium)
-            if (status is VpnStatus.Running && stats != null) TrafficInfo(stats)
+            if (status is VpnStatus.Running && traffic != null) TrafficInfo(traffic)
         }
     }
 }
 
-/** Скорость считается по разнице счётчиков между опросами (раз в секунду). */
+/** Скорость считает сервис (раз в секунду), здесь только показ. */
 @Composable
-private fun TrafficInfo(stats: CoreStats) {
-    var prev by remember { mutableStateOf<CoreStats?>(null) }
-    var prevAt by remember { mutableLongStateOf(0L) }
-    var down by remember { mutableLongStateOf(0L) }
-    var up by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(stats) {
-        val now = System.nanoTime()
-        prev?.let { p ->
-            val dt = (now - prevAt).coerceAtLeast(1) / 1e9
-            down = ((stats.bytesDown - p.bytesDown) / dt).toLong().coerceAtLeast(0)
-            up = ((stats.bytesUp - p.bytesUp) / dt).toLong().coerceAtLeast(0)
-        }
-        prev = stats
-        prevAt = now
-    }
+private fun TrafficInfo(t: Traffic) {
+    val s = t.stats
     Spacer(Modifier.height(8.dp))
     Text(
-        "↓ ${formatBytes(down)}/с   ↑ ${formatBytes(up)}/с",
+        "↓ ${formatBytes(t.downPerSec)}/с   ↑ ${formatBytes(t.upPerSec)}/с",
         style = MaterialTheme.typography.titleMedium,
     )
     Text(
-        "Всего ↓ ${formatBytes(stats.bytesDown)} ↑ ${formatBytes(stats.bytesUp)} · " +
-            "соединений TCP ${stats.tcpActive}, UDP ${stats.udpActive}" +
-            if (stats.dialErrors > 0) " · ошибок подключения ${stats.dialErrors}" else "",
+        "Напрямую ↓ ${formatBytes(s.directDown)} ↑ ${formatBytes(s.directUp)} · " +
+            "через сервер ↓ ${formatBytes(s.serverDown)} ↑ ${formatBytes(s.serverUp)}",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    Text(
+        buildString {
+            append("Соединений TCP ${s.tcpActive}, UDP ${s.udpActive}")
+            if (s.dialErrors > 0) append(" · не подключились ${s.dialErrors}")
+            if (s.dnsFailures > 0) append(" · сбоев DNS ${s.dnsFailures}")
+            if (s.networkResets > 0) append(" · смен сети ${s.networkResets}")
+        },
         style = MaterialTheme.typography.bodySmall,
     )
 }
 
-private fun formatBytes(b: Long): String = when {
+internal fun formatBytes(b: Long): String = when {
     b >= 1L shl 30 -> "%.2f ГБ".format(b / (1L shl 30).toDouble())
     b >= 1L shl 20 -> "%.1f МБ".format(b / (1L shl 20).toDouble())
     b >= 1L shl 10 -> "%.0f КБ".format(b / (1L shl 10).toDouble())

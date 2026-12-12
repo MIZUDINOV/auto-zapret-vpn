@@ -1,5 +1,6 @@
 package dev.zvpn.vpn
 
+import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -7,14 +8,18 @@ import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 
 /**
  * Следит за физической сетью, через которую реально идёт трафик (Wi-Fi или мобильная).
  *
  * Наш процесс сам находится внутри VPN, поэтому обычный default-network callback
  * вернул бы наш же VPN. Запрос с NOT_VPN даёт лучшую физическую сеть.
+ * [onChange] вызывается при смене сети или её описания (тип, оператор, роуминг).
  */
 internal class UnderlyingNetworkMonitor(
+    private val context: Context,
     private val cm: ConnectivityManager,
     private val onChange: (network: Network?, description: String) -> Unit,
 ) {
@@ -23,7 +28,7 @@ internal class UnderlyingNetworkMonitor(
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            val desc = describe(caps)
+            val desc = describe(context, network, caps)
             if (network != current || desc != currentDesc) {
                 current = network
                 currentDesc = desc
@@ -63,15 +68,27 @@ internal class UnderlyingNetworkMonitor(
     }
 
     companion object {
-        fun describe(caps: NetworkCapabilities): String {
-            val type = when {
+        /** «Wi-Fi #119» или «мобильная MTS RUS, роуминг #121» для журнала. */
+        fun describe(context: Context, network: Network, caps: NetworkCapabilities): String {
+            val parts = mutableListOf<String>()
+            parts += when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "мобильная"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "мобильная " + operatorName(context)
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
                 else -> "другая"
             }
-            val metered = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) "" else ", лимитная"
-            return type + metered
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)) parts += "роуминг"
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) parts += "лимитная"
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) parts += "без проверки интернета"
+            return parts.joinToString(", ") + " #$network"
+        }
+
+        /** Оператор SIM-карты, через которую идут мобильные данные. Разрешений не требует. */
+        private fun operatorName(context: Context): String {
+            val tm = context.getSystemService(TelephonyManager::class.java) ?: return "?"
+            val sub = SubscriptionManager.getDefaultDataSubscriptionId()
+            val data = if (sub != SubscriptionManager.INVALID_SUBSCRIPTION_ID) tm.createForSubscriptionId(sub) else tm
+            return data.networkOperatorName.ifBlank { data.simOperatorName }.ifBlank { "?" }
         }
     }
 }

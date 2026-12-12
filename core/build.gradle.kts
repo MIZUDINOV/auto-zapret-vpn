@@ -39,7 +39,10 @@ android {
 
 // Go-ядро (core/go) собирается в libzvgo.so; CMake подключает её как IMPORTED-библиотеку
 // (src/main/cpp/CMakeLists.txt), и AGP сам кладёт её в APK рядом с libzvpncore.so.
-// Нужен Go в PATH; нужная версия тулчейна скачается сама по go.mod.
+// Нужен Go 1.21+ в PATH (или путь к нему в свойстве zvpn.go, например в
+// ~/.gradle/gradle.properties: zvpn.go=C:/Go/bin/go.exe). Нужная версия тулчейна
+// (см. go.mod) скачается сама при первой сборке.
+val goBinary = providers.gradleProperty("zvpn.go").orElse("go")
 val goSrcDir = layout.projectDirectory.dir("go")
 val goOutDir = layout.buildDirectory.dir("go/arm64-v8a")
 
@@ -65,7 +68,7 @@ val buildGoCore = tasks.register<Exec>("buildGoCore") {
     environment("CGO_ENABLED", "1")
     environment("CC", cc.absolutePath)
     commandLine(
-        "go", "build",
+        goBinary.get(), "build",
         "-buildmode=c-shared",
         "-trimpath",
         // 16 КБ-выравнивание страниц (требование Android 15+) и SONAME для линковки из CMake.

@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -28,12 +29,15 @@ func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 }
 
 func TestTCPHalfClose(t *testing.T) {
-	app, client := tcpPair(t)   // приложение ↔ стек
+	app, client := tcpPair(t)    // приложение ↔ стек
 	remote, server := tcpPair(t) // ядро ↔ сервер
 	var up, down atomic.Int64
+	flow := &Flow{}
 
 	done := make(chan Result, 1)
-	go func() { done <- TCP(client, remote, &up, &down) }()
+	go func() {
+		done <- TCP(client, remote, Opts{Flow: flow, Up: []*atomic.Int64{&up}, Down: []*atomic.Int64{&down}})
+	}()
 
 	// Приложение отправляет запрос и закрывает запись (как HTTP/1.0-клиент).
 	app.Write([]byte("hello"))
@@ -54,22 +58,23 @@ func TestTCPHalfClose(t *testing.T) {
 
 	select {
 	case res := <-done:
-		if res.Err != nil || res.Up != 5 || res.Down != 6 {
+		if res.Err != nil || res.Up != 5 || res.Down != 6 || res.FirstEOF != SideApp {
 			t.Fatalf("result %+v", res)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("relay did not finish")
 	}
-	if up.Load() != 5 || down.Load() != 6 {
-		t.Fatalf("counters up=%d down=%d", up.Load(), down.Load())
+	if up.Load() != 5 || down.Load() != 6 || flow.Up.Load() != 5 {
+		t.Fatalf("counters up=%d down=%d flow=%d", up.Load(), down.Load(), flow.Up.Load())
 	}
 }
 
-func TestTCPResetClosesBoth(t *testing.T) {
+// Сброс со стороны сервера должен дойти до приложения сбросом, а не тихим FIN.
+func TestTCPServerResetIsPropagated(t *testing.T) {
 	app, client := tcpPair(t)
 	remote, server := tcpPair(t)
 	done := make(chan Result, 1)
-	go func() { done <- TCP(client, remote, nil, nil) }()
+	go func() { done <- TCP(client, remote, Opts{}) }()
 
 	app.Write([]byte("x"))
 	buf := make([]byte, 1)
@@ -77,14 +82,37 @@ func TestTCPResetClosesBoth(t *testing.T) {
 	server.SetLinger(0)
 	server.Close() // RST от сервера
 
+	var res Result
 	select {
-	case <-done:
+	case res = <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("relay did not finish after remote reset")
 	}
+	if res.ErrSide != SideServer || res.Err == nil {
+		t.Fatalf("result %+v", res)
+	}
 	app.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err := app.Read(buf); err == nil {
-		t.Fatal("app connection should be closed")
+	_, err := app.Read(buf)
+	if err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("app must see a reset, got %v", err)
+	}
+}
+
+func TestTCPHalfCloseIdle(t *testing.T) {
+	app, client := tcpPair(t)
+	remote, server := tcpPair(t)
+	_ = server
+	done := make(chan Result, 1)
+	go func() { done <- TCP(client, remote, Opts{HalfCloseIdle: 300 * time.Millisecond}) }()
+
+	app.CloseWrite() // приложение закончило, сервер молчит и не закрывается
+	select {
+	case res := <-done:
+		if !errors.Is(res.Err, ErrHalfCloseIdle) {
+			t.Fatalf("result %+v", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("half-closed idle connection was not closed")
 	}
 }
 
@@ -97,7 +125,9 @@ func TestUDPIdleTimeout(t *testing.T) {
 
 	done := make(chan Result, 1)
 	start := time.Now()
-	go func() { done <- UDP(client, remote, 200*time.Millisecond, &up, &down) }()
+	go func() {
+		done <- UDP(client, remote, 200*time.Millisecond, Opts{Up: []*atomic.Int64{&up}, Down: []*atomic.Int64{&down}})
+	}()
 
 	go func() {
 		buf := make([]byte, 64)
