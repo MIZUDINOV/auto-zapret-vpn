@@ -1,0 +1,23 @@
+# Gradle / Android Studio
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Секреты: конфиги WireGuard и ключи не коммитим
+*.conf
+*.keystore
+*.jks
+
+# Журналы и захваты трафика
+*.log
+*.pcap
+*.pcapng
+
+.DS_Store
+Thumbs.db
