@@ -36,3 +36,43 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+// Go-ядро (core/go) собирается в libzvgo.so; CMake подключает её как IMPORTED-библиотеку
+// (src/main/cpp/CMakeLists.txt), и AGP сам кладёт её в APK рядом с libzvpncore.so.
+// Нужен Go в PATH; нужная версия тулчейна скачается сама по go.mod.
+val goSrcDir = layout.projectDirectory.dir("go")
+val goOutDir = layout.buildDirectory.dir("go/arm64-v8a")
+
+val buildGoCore = tasks.register<Exec>("buildGoCore") {
+    description = "Builds the Go core (core/go) into libzvgo.so for arm64-v8a"
+    group = "build"
+    inputs.files(fileTree(goSrcDir) { include("**/*.go", "go.mod", "go.sum") })
+    outputs.dir(goOutDir)
+
+    val os = System.getProperty("os.name").lowercase()
+    val windows = "win" in os
+    val host = when {
+        windows -> "windows-x86_64"
+        "mac" in os -> "darwin-x86_64"
+        else -> "linux-x86_64"
+    }
+    val ndk = androidComponents.sdkComponents.ndkDirectory.get().asFile
+    val cc = ndk.resolve("toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android29-clang" + if (windows) ".cmd" else "")
+
+    workingDir = goSrcDir.asFile
+    environment("GOOS", "android")
+    environment("GOARCH", "arm64")
+    environment("CGO_ENABLED", "1")
+    environment("CC", cc.absolutePath)
+    commandLine(
+        "go", "build",
+        "-buildmode=c-shared",
+        "-trimpath",
+        // 16 КБ-выравнивание страниц (требование Android 15+) и SONAME для линковки из CMake.
+        "-ldflags", "-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384,-soname=libzvgo.so",
+        "-o", goOutDir.get().file("libzvgo.so").asFile.absolutePath,
+        "./bridge",
+    )
+}
+
+tasks.named("preBuild") { dependsOn(buildGoCore) }

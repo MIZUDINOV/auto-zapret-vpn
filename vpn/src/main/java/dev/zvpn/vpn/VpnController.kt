@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import androidx.core.content.ContextCompat
+import dev.zvpn.core.CoreStats
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +26,11 @@ sealed interface VpnStatus {
 object VpnController {
     private val _status = MutableStateFlow<VpnStatus>(VpnStatus.Stopped)
     val status: StateFlow<VpnStatus> = _status.asStateFlow()
+
+    private val _stats = MutableStateFlow<CoreStats?>(null)
+
+    /** Счётчики ядра раз в секунду, пока VPN работает; null — ядро не запущено. */
+    val stats: StateFlow<CoreStats?> = _stats.asStateFlow()
 
     private val _mode = MutableStateFlow(VpnMode.AUTO)
     val mode: StateFlow<VpnMode> = _mode.asStateFlow()
@@ -54,5 +60,9 @@ object VpnController {
 
     internal fun update(status: VpnStatus) {
         _status.value = status
+    }
+
+    internal fun updateStats(stats: CoreStats?) {
+        _stats.value = stats
     }
 }
