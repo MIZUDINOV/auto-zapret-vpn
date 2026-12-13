@@ -396,9 +396,45 @@ func TestAutoSummaryAndDefaultRoute(t *testing.T) {
 
 // Все стратегии по умолчанию разбираются модулем обхода (иначе они молча пропадают).
 func TestDefaultStrategiesAreValid(t *testing.T) {
-	for _, id := range Default().Bypass.Strategies {
+	ids := Default().Bypass.Strategies
+	for _, s := range Default().Services {
+		for _, g := range s.Groups {
+			ids = append(ids, g.Strategies...)
+		}
+	}
+	for _, id := range ids {
 		if _, err := desyncParse(id); err != nil {
 			t.Errorf("%s: %v", id, err)
 		}
+	}
+}
+
+// Группа со своим списком берёт его; явный список пользователя действует на все группы.
+func TestGroupStrategies(t *testing.T) {
+	e, err := New(Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	video := e.Classify(Input{SNI: "rr1---sn-abc.googlevideo.com"})
+	api := e.Classify(Input{SNI: "youtubei.googleapis.com"})
+	if v := e.Strategies(video); len(v) == 0 || v[0] != "tlsrec(sld+3)+fake(-1,tpl)" {
+		t.Fatalf("video: %v", v)
+	}
+	if a := e.Strategies(api); a[0] != Default().Bypass.Strategies[0] {
+		t.Fatalf("api: %v", a)
+	}
+	if !e.OwnStrategies(video) || e.OwnStrategies(api) || e.OwnStrategies(Label{}) {
+		t.Fatal("OwnStrategies")
+	}
+	c, _, err := Load([]byte(`{"bypass":{"strategies":["split(1)"]}}`), false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := e2.Strategies(video); len(v) != 1 || v[0] != "split(1)" {
+		t.Fatalf("override: %v", v)
 	}
 }

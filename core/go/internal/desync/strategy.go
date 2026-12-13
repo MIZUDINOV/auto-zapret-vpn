@@ -118,6 +118,16 @@ func (s Strategy) NeedsHost() bool {
 	return false
 }
 
+// HasFake: в стратегии есть подделка (fake).
+func (s Strategy) HasFake() bool {
+	for _, st := range s.Steps {
+		if st.Kind == KindFake {
+			return true
+		}
+	}
+	return false
+}
+
 // NeedsHops: у стратегии есть подделка с TTL от числа хопов.
 func (s Strategy) NeedsHops() bool {
 	for _, st := range s.Steps {

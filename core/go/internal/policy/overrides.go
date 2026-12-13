@@ -117,7 +117,13 @@ func Merge(def Config, o Overrides) (Config, []string) {
 	}
 	if b := o.Bypass; b != nil {
 		if len(b.Strategies) > 0 {
+			// Явный список пользователя — для всех групп (и отладки).
 			c.Bypass.Strategies = slices.Clone(b.Strategies)
+			for i := range c.Services {
+				for j := range c.Services[i].Groups {
+					c.Services[i].Groups[j].Strategies = nil
+				}
+			}
 		}
 		if b.BudgetMs != nil {
 			c.Bypass.BudgetMs = *b.BudgetMs
@@ -140,6 +146,7 @@ func clone(c Config) Config {
 		groups := make([]Group, len(s.Groups))
 		for j, g := range s.Groups {
 			g.Domains = slices.Clone(g.Domains)
+			g.Strategies = slices.Clone(g.Strategies)
 			groups[j] = g
 		}
 		s.Groups = groups

@@ -97,8 +97,9 @@ type Tunnel struct {
 	// quicRejectAt — время первого отказа QUIC по адресу (замер отката на TCP).
 	quicRejectAt map[netip.Addr]time.Time
 	hopsMu       sync.Mutex
-	hopsCache    map[string]*hopEntry // «сеть|подсеть» → число хопов (TTL подделки)
-	nodeBad      map[string]time.Time // «сеть|подсеть|стратегия» → до какого времени не начинать с неё
+	hopsCache    map[string]*hopEntry     // «сеть|подсеть» → число хопов (TTL подделки)
+	nodeBad      map[string]time.Time     // «сеть|подсеть|стратегия» → до какого времени не начинать с неё
+	nodeGood     map[string]nodeGoodEntry // «сеть|подсеть» → стратегия, давшая там данные
 
 	ownerSem chan struct{} // ограничение одновременных запросов «чьё соединение»
 
@@ -106,7 +107,8 @@ type Tunnel struct {
 	// со старыми настройками, не запоминает решение, принятое по ним.
 	policyGen atomic.Uint64
 
-	parsed atomic.Pointer[parsedStrategies] // разобранные стратегии текущих настроек
+	parsedMu sync.Mutex
+	parsed   *parsedStrategies // разобранные стратегии текущих настроек
 }
 
 func Start(cfg Config) (*Tunnel, error) {
@@ -144,7 +146,7 @@ func Start(cfg Config) (*Tunnel, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, ownerSem: make(chan struct{}, ownerSlots)}
+	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, ownerSem: make(chan struct{}, ownerSlots)}
 
 	tcpFwd := tcp.NewForwarder(s, 0, tcpMaxInFlight, t.handleTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)

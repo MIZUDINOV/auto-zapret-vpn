@@ -162,7 +162,10 @@ func lostWait(rtt time.Duration) time.Duration { return max(800*time.Millisecond
 // Establish пробует кандидатов по очереди. Первая попытка — на уже открытом
 // соединении p.Conn; каждая следующая — на новом соединении с тем же первым
 // пакетом (сервер ещё ничего не получил, повтор безопасен). Возвращает
-// соединение, прошедшее до ServerHello, или ErrExhausted (все соединения закрыты).
+// соединение, прошедшее до ServerHello, или ErrExhausted: все соединения
+// закрыты, кроме случая, когда ни одной попытки не было (все кандидаты
+// неприменимы, пустой список, отмена или бюджет до первой попытки) — тогда
+// нетронутое p.Conn возвращается в Result.Conn и закрывать его — вызывающему.
 func Establish(ctx context.Context, p Params) (Result, error) {
 	var res Result
 	deadline := time.Now().Add(p.Budget)
@@ -235,8 +238,10 @@ func Establish(ctx context.Context, p Params) (Result, error) {
 			return res, ErrExhausted
 		}
 	}
-	if conn != nil {
+	if conn != nil && (conn != p.Conn || attempts > 0) {
 		abort(conn)
+	} else if conn != nil {
+		res.Conn = conn // ни одной попытки (все неприменимы): соединение не тронуто — вернуть вызывающему
 	}
 	return res, ErrExhausted
 }

@@ -2,7 +2,7 @@ package policy
 
 // DefaultsVersion увеличивается при каждом изменении умолчаний: приложение
 // видит, что умолчания обновились, и сливает с ними сохранённые правки.
-const DefaultsVersion = 4
+const DefaultsVersion = 5
 
 // Default — настройки по умолчанию.
 //
@@ -19,7 +19,14 @@ func Default() Config {
 				Apps: []string{"com.google.android.youtube", "com.google.android.apps.youtube.music",
 					"com.google.android.apps.youtube.kids", "app.revanced.android.youtube"},
 				Groups: []Group{
-					{ID: "video", QUIC: QUICReject, Domains: []string{"googlevideo.com"}},
+					// Видеоузлы: только приёмы, при которых DPI первым видит подделку
+					// с google.com и не собирает настоящее имя (2026-12-13: разрезы и
+					// одиночный disorder показывают имя, а ТСПУ, по отчётам, помнит адрес).
+					{ID: "video", QUIC: QUICReject, Domains: []string{"googlevideo.com"}, Strategies: []string{
+						"tlsrec(sld+3)+fake(-1,tpl)",
+						"tlsrec(endhost-5)+fake(-1,tpl)",
+						"fake(s+1)+disorder(sld+2)",
+					}},
 					{ID: "api", QUIC: QUICReject, Domains: []string{
 						"youtube.com", "youtu.be", "yt.be", "youtube-nocookie.com", "youtubekids.com",
 						"youtubei.googleapis.com", "youtube.googleapis.com",

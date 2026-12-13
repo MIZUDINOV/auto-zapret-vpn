@@ -232,11 +232,13 @@ func TestSelectorFlow(t *testing.T) {
 	if s2.State(Key{"cell:МТС", "youtube", "video"}) != "подбор" {
 		t.Fatal("key leak across networks")
 	}
-	// Две неудачи подтверждённую не снимают; три без успехов — снимают.
-	s2.Report(k, "split(2)", FailTimeout)
-	s2.Report(k, "split(2)", FailRST)
+	// После перезапуска успехов в окне нет: четыре неудачи подряд — снимают,
+	// три — нет.
+	for i := 0; i < 3; i++ {
+		s2.Report(k, "split(2)", FailTimeout)
+	}
 	if !strings.HasPrefix(s2.State(k), "подтверждена") {
-		t.Fatal("dropped after two failures")
+		t.Fatal("dropped after three failures")
 	}
 	s2.Report(k, "split(2)", FailRST)
 	if s2.State(k) != "подбор" {
@@ -370,8 +372,9 @@ func TestSuspectBanSameAddress(t *testing.T) {
 	if st := s.State(k); !strings.Contains(st, "подтверждена") {
 		t.Fatalf("dropped after one address: %s", st)
 	}
-	s.ReportAt(k, "longsplit", SuspectBan, "2.2.2.2")
-	s.ReportAt(k, "longsplit", SuspectBan, "3.3.3.3")
+	for _, ip := range []string{"2.2.2.2", "3.3.3.3", "4.4.4.4", "5.5.5.5", "6.6.6.6", "7.7.7.7", "8.8.8.8"} {
+		s.ReportAt(k, "longsplit", SuspectBan, ip)
+	}
 	if st := s.State(k); strings.Contains(st, "подтверждена") {
 		t.Fatalf("kept after two addresses: %s", st)
 	}
@@ -398,8 +401,9 @@ func TestSelectorRatioAndProven(t *testing.T) {
 	cands := strategies(t, "split(1)", "split(2)", "split(3)", "split(4)")
 	k := Key{"wifi:x", "youtube", "video"}
 	s.Confirm(k, "split(3)")
-	for i := 0; i < 4; i++ {
-		s.Report(k, "split(3)", OK)
+	// Данные идут вперемешку со смертями (как на видеоузлах) — рабочую не снимаем.
+	for i := 0; i < 6; i++ {
+		s.Confirm(k, "split(3)")
 		s.Report(k, "split(3)", FailTimeout)
 	}
 	if st := s.State(k); !strings.HasPrefix(st, "подтверждена") {
@@ -411,8 +415,10 @@ func TestSelectorRatioAndProven(t *testing.T) {
 	s2.Report(k, "split(1)", OK)
 	s2.Confirm(k, "split(4)")
 	s2.Confirm(k, "split(2)")
+	// Рабочая split(4) жива — подтверждение split(2) её не вытесняет, но
+	// split(2) идёт второй, раньше непроверенных.
 	got := s2.Pick(k, cands, "")
-	if got[0].ID != "split(2)" || got[1].ID != "split(4)" {
+	if got[0].ID != "split(4)" || got[1].ID != "split(2)" {
 		t.Fatalf("proven not first: %v", ids(got))
 	}
 }
@@ -433,4 +439,44 @@ func TestFindHopsGuess(t *testing.T) {
 			t.Fatalf("want %d guess %d: got %d probes %d", c.want, c.guess, got, n)
 		}
 	}
+}
+
+// Умершая рабочая (после последнего успеха — 4 неудачи) уступает другой
+// подтверждённой, даже если раньше успехов было много; рабочая не из списка — забывается.
+func TestSelectorDeadAndStale(t *testing.T) {
+	s := NewSelector("")
+	k := Key{"wifi:x", "youtube", "video"}
+	for i := 0; i < 30; i++ {
+		s.Confirm(k, "split(1)")
+	}
+	for i := 0; i < 4; i++ {
+		s.Report(k, "split(1)", FailDead)
+	}
+	s.Confirm(k, "split(2)")
+	if id, ok := s.Known(k); id != "split(2)" || !ok {
+		t.Fatalf("dead strategy kept: %s %v", id, ok)
+	}
+	got := s.Pick(k, strategies(t, "split(3)", "split(4)"), "")
+	if id, _ := s.Known(k); id != "" || got[0].ID == "split(2)" {
+		t.Fatalf("stale known kept: %q %v", id, ids(got))
+	}
+}
+
+// Все кандидаты неприменимы (нет числа хопов): попыток не было — первое
+// соединение не рвётся, а возвращается для запасного захода.
+func TestAllNotApplicableKeepsConn(t *testing.T) {
+	f := startFakeDPI(t, sniDPI)
+	p := params(t, f, strategies(t, "fake(-1)", "tlsrec(sld+3)+fake(-1,tpl)"))
+	p.Hops = func(context.Context) int { return 0 }
+	res, err := Establish(context.Background(), p)
+	if err == nil || res.Conn != p.Conn || len(res.Attempts) != 2 {
+		t.Fatalf("err %v conn %v attempts %+v", err, res.Conn != nil, res.Attempts)
+	}
+	p2 := p
+	p2.Conn, p2.Candidates = res.Conn, strategies(t, "tlsrec(s+1)+split(s+1)")
+	res2, err := Establish(context.Background(), p2)
+	if err != nil || res2.Conn == nil {
+		t.Fatalf("fallback on kept conn: %v", err)
+	}
+	res2.Conn.Close()
 }

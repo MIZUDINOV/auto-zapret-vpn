@@ -52,6 +52,10 @@ type Group struct {
 	ID      string   `json:"id"`
 	Domains []string `json:"domains"`
 	QUIC    QUIC     `json:"quic"`
+	// Strategies — свой список стратегий обхода группы (по порядку проверки);
+	// пусто — общий Bypass.Strategies. Для видео — только «безопасные» приёмы:
+	// неудачная попытка не должна показывать DPI настоящее имя.
+	Strategies []string `json:"strategies,omitempty"`
 }
 
 // Service — сервис из списка ТЗ («серверы, ключи, список сервисов и параметры
@@ -145,6 +149,7 @@ func (c Config) Validate(wgAvailable bool) error {
 					add("сервис %s/%s: %v", s.ID, g.ID, err)
 				}
 			}
+
 		}
 		for _, a := range s.Apps {
 			if !validPackage(a) {

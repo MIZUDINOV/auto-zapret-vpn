@@ -474,6 +474,21 @@ func strictest(groups []Group) QUIC {
 	return q
 }
 
+// OwnStrategies: у группы метки свой список стратегий (не общий).
+func (e *Engine) OwnStrategies(l Label) bool {
+	return l.Known() && l.group >= 0 && len(e.cfg.Services[l.svc].Groups[l.group].Strategies) > 0
+}
+
+// Strategies — стратегии обхода для группы метки: свой список группы или общий.
+func (e *Engine) Strategies(l Label) []string {
+	if l.Known() && l.group >= 0 {
+		if g := e.cfg.Services[l.svc].Groups[l.group]; len(g.Strategies) > 0 {
+			return g.Strategies
+		}
+	}
+	return e.cfg.Bypass.Strategies
+}
+
 // ExcludedHost: не следить за зависанием (долгие опросы сервиса).
 func (e *Engine) ExcludedHost(l Label) bool {
 	if !l.Known() || l.Host == "" {

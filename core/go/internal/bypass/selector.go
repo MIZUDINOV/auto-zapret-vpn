@@ -31,8 +31,8 @@ const (
 	// failsToDrop и больше, чем успехов: YouTube открывает много соединений
 	// сразу, и две случайные неудачи за минуту набираются у рабочей стратегии
 	// (Tele2, 2026-12-13: подтверждённая снималась каждые несколько секунд).
-	failsToDrop = 3
-	failWindow  = 2 * time.Minute
+	failsToDrop = 4
+	failWindow  = 10 * time.Minute
 	// recentOK — стратегия, прошедшая в этой сети за это время, пробуется
 	// раньше непроверенных.
 	recentOK = 15 * time.Minute
@@ -57,6 +57,21 @@ func (h *stratHist) trim(now time.Time) {
 // score — успехов минус неудач за recentOK.
 func (h *stratHist) score() int { return len(h.oks) - len(h.fails) }
 
+// alive: у рабочей есть успех в окне и после последнего успеха меньше
+// failsToDrop неудач (старые успехи не прикрывают стратегию, которая умерла).
+func (e *entry) alive() bool {
+	if len(e.oks) == 0 {
+		return false
+	}
+	after := 0
+	for _, f := range e.fails {
+		if !f.at.Before(e.lastOK) {
+			after++
+		}
+	}
+	return after < failsToDrop
+}
+
 func (e *entry) histOf(id string) *stratHist {
 	h := e.hist[id]
 	if h == nil {
@@ -71,7 +86,8 @@ type entry struct {
 	confirmed bool   // подтверждена реальной передачей данных
 	since     time.Time
 	fails     []failRec             // недавние неудачи known
-	oks       []time.Time           // недавние успехи known
+	oks       []time.Time           // недавние успехи known (подтверждения данными)
+	lastOK    time.Time             // последний успех known
 	hist      map[string]*stratHist // стратегия → недавние успехи и неудачи в этой сети
 	demoted   map[string]time.Time  // стратегия → до какого времени понижена
 	rr        int                   // сдвиг перебора: параллельные соединения пробуют разное
@@ -128,6 +144,15 @@ func (s *Selector) Pick(k Key, all []desync.Strategy, force string) []desync.Str
 	// Порядок: рабочая; проходившие в этой сети (успехов больше неудач) — по
 	// балансу; непроверенные (перебор со сдвигом); понижённые и с перевесом
 	// неудач — в конце.
+	// Рабочая не из текущего списка (старые умолчания, правка пользователя)
+	// не пробуется и не может быть снята неудачами — забываем её.
+	if e.known != "" && !slices.ContainsFunc(all, func(st desync.Strategy) bool { return st.ID == e.known }) {
+		logx.Infof("обход [%s]: стратегии %s нет в текущем списке → подбор заново", k, e.known)
+		if e.confirmed {
+			s.markDirty()
+		}
+		e.known, e.confirmed, e.fails, e.oks, e.lastOK = "", false, nil, nil, time.Time{}
+	}
 	var first, proven, rest, demoted []desync.Strategy
 	score := map[string]int{}
 	for _, st := range all {
@@ -174,10 +199,7 @@ func (s *Selector) ReportAt(k Key, id string, o Outcome, where string) {
 		delete(e.demoted, id)
 		// ServerHello — ещё не успех: соединение может умереть после рукопожатия
 		// (Tele2, 2026-12-13: longsplit проходил рукопожатие и умирал). В баланс
-		// идут только подтверждения данными (Confirm) и неудачи.
-		if id == e.known {
-			e.oks = append(slices.DeleteFunc(e.oks, func(t time.Time) bool { return now.Sub(t) > failWindow }), now)
-		}
+		// и в счёт успехов рабочей идут только подтверждения данными (Confirm).
 		if e.known == "" || (!e.confirmed && e.known != id) {
 			e.known, e.since = id, now
 		}
@@ -204,13 +226,28 @@ func (s *Selector) ReportAt(k Key, id string, o Outcome, where string) {
 		}
 		e.fails = append(e.fails, failRec{at: now, where: where, ban: o == SuspectBan})
 		e.oks = slices.DeleteFunc(e.oks, func(t time.Time) bool { return now.Sub(t) > failWindow })
-		if len(e.fails) >= failsToDrop && len(e.fails) > len(e.oks) {
+		// Стабильный режим: часть соединений к видеоузлам DPI убивает случайно
+		// при любой стратегии — снимаем, только если стратегия перестала
+		// работать (после последнего успеха — failsToDrop неудач) или неудач
+		// втрое больше успехов.
+		if (!e.alive() && len(e.fails) >= failsToDrop) || (len(e.fails) >= 2*failsToDrop && len(e.fails) >= 3*len(e.oks)) {
 			logx.Infof("обход [%s]: стратегия %s перестала работать (неудач %d, успехов %d за %s) → подбор заново",
 				k, id, len(e.fails), len(e.oks), failWindow)
-			e.known, e.confirmed, e.fails, e.oks = "", false, nil, nil
+			e.known, e.confirmed, e.fails, e.oks, e.lastOK = "", false, nil, nil, time.Time{}
 			s.markDirty()
 		}
 	}
+}
+
+// Known — текущая рабочая стратегия ключа и подтверждена ли она данными.
+func (s *Selector) Known(k Key) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.m[k]
+	if e == nil {
+		return "", false
+	}
+	return e.known, e.confirmed
 }
 
 // Confirm — по соединению со стратегией id реально пошли данные.
@@ -219,7 +256,11 @@ func (s *Selector) Confirm(k Key, id string) {
 	defer s.mu.Unlock()
 	e := s.get(k)
 	now := s.now()
+	e.histOf(id).oks = append(e.histOf(id).oks, now)
+	outOfWindow := func(t time.Time) bool { return now.Sub(t) > failWindow }
 	if e.known == id && e.confirmed {
+		e.oks = append(slices.DeleteFunc(e.oks, outOfWindow), now)
+		e.lastOK = now
 		// Освежаем срок хранения, но в файл пишем не чаще раза в сутки.
 		if now.Sub(e.since) > 24*time.Hour {
 			e.since = now
@@ -227,9 +268,15 @@ func (s *Selector) Confirm(k Key, id string) {
 		}
 		return
 	}
+	// Подтвердилась другая стратегия, а рабочая жива (есть свежие успехи):
+	// рабочую не меняем — иначе с учётом по узлам группа «перещёлкивалась» бы.
+	e.oks = slices.DeleteFunc(e.oks, outOfWindow)
+	if e.confirmed && e.known != id && e.alive() {
+		delete(e.demoted, id)
+		return
+	}
 	first := !e.confirmed || e.known != id
-	e.known, e.confirmed, e.since, e.fails, e.oks = id, true, now, nil, nil
-	e.histOf(id).oks = append(e.histOf(id).oks, now)
+	e.known, e.confirmed, e.since, e.fails, e.oks, e.lastOK = id, true, now, nil, []time.Time{now}, now
 	delete(e.demoted, id)
 	if first {
 		logx.Infof("обход [%s]: стратегия %s подтверждена данными → запомнена для этой сети", k, id)
@@ -305,6 +352,9 @@ func (s *Selector) load() {
 		}
 		e := s.get(k)
 		e.known, e.confirmed, e.since = v.Strategy, true, v.At
+		// Фора после перезапуска: одна случайная неудача или чужое
+		// подтверждение не должны сразу менять сохранённую стратегию.
+		e.oks, e.lastOK = []time.Time{s.now()}, s.now()
 		n++
 	}
 	if n > 0 {

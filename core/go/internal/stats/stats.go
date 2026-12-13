@@ -66,17 +66,18 @@ type Counters struct {
 	OwnerSkipped      atomic.Int64 // запрос владельца пропущен: слишком много одновременных
 
 	// Обход DPI.
-	BypassConns      atomic.Int64 // соединений с обходом
-	BypassOK         atomic.Int64 // дошли до ServerHello
-	BypassFailed     atomic.Int64 // все попытки неудачны → RST приложению
-	BypassAttempts   atomic.Int64 // попыток всего
-	BypassReplays    atomic.Int64 // повторов первого пакета в новом соединении
-	BypassNA         atomic.Int64 // стратегия не подошла к ClientHello
-	BypassConfirmed  atomic.Int64 // стратегия подтверждена данными
-	BypassSuspectBan atomic.Int64 // подозрение на временный бан адреса
-	BypassDead       atomic.Int64 // рукопожатие прошло, после запроса данных нет
-	QUICFaked        atomic.Int64 // потоков QUIC с UDP-подделкой перед первым пакетом
-	QUICFallback     atomic.Int64 // QUIC с подделкой не работал → узлу отказ, откат на TCP
+	BypassConns          atomic.Int64 // соединений с обходом
+	BypassOK             atomic.Int64 // дошли до ServerHello
+	BypassFailed         atomic.Int64 // все попытки неудачны → RST приложению
+	BypassAttempts       atomic.Int64 // попыток всего
+	BypassReplays        atomic.Int64 // повторов первого пакета в новом соединении
+	BypassNA             atomic.Int64 // стратегия не подошла к ClientHello
+	BypassConfirmed      atomic.Int64 // стратегия подтверждена данными
+	BypassSuspectBan     atomic.Int64 // подозрение на временный бан адреса
+	BypassDead           atomic.Int64 // рукопожатие прошло, после запроса данных нет
+	QUICFaked            atomic.Int64 // потоков QUIC с UDP-подделкой перед первым пакетом
+	QUICFallback         atomic.Int64 // QUIC с подделкой не работал → узлу отказ, откат на TCP
+	BypassFallbackGlobal atomic.Int64 // стратегии группы неприменимы → общие без подделки
 
 	NetworkResets  atomic.Int64 // сколько раз сеть менялась с обрывом соединений
 	ResetConns     atomic.Int64 // сколько соединений оборвано из-за смены сети

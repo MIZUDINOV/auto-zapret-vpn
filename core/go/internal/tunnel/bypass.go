@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -43,17 +44,43 @@ func (b *connBox) Load() net.Conn {
 }
 
 type parsedStrategies struct {
-	eng  *policy.Engine
-	list []desync.Strategy
+	eng   *policy.Engine
+	lists map[string][]desync.Strategy // список ID (через \x00) → разобранные
 }
 
-// strategies — разобранные стратегии из настроек (кэш на снимок настроек).
-func (t *Tunnel) strategies(pol *policy.Engine) []desync.Strategy {
-	if p := t.parsed.Load(); p != nil && p.eng == pol {
-		return p.list
+// strategiesFor — разобранные стратегии группы метки (свой список группы или
+// общий). Кэш на настройки: разбор — один раз на список.
+func (t *Tunnel) strategiesFor(pol *policy.Engine, l policy.Label) []desync.Strategy {
+	ids := pol.Strategies(l)
+	key := strings.Join(ids, "\x00")
+	t.parsedMu.Lock()
+	defer t.parsedMu.Unlock()
+	p := t.parsed
+	if p == nil || p.eng != pol {
+		p = &parsedStrategies{eng: pol, lists: map[string][]desync.Strategy{}}
+		t.parsed = p
 	}
+	if list, ok := p.lists[key]; ok {
+		return list
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	list := parseStrategies(ids)
+	if len(list) == 0 && l.Known() {
+		// Список группы не разобрался целиком (ошибка в настройках) — общий,
+		// а не «обход выключен без единой попытки». (Без рекурсии: parsedMu взят.)
+		logx.Every("bypass-badlist "+l.Service+"·"+l.Group, 10*time.Minute, logx.Warn,
+			"обход [%s·%s]: в списке стратегий группы нет ни одной верной → общий список", l.Service, l.Group)
+		list = parseStrategies(pol.Strategies(policy.Label{}))
+	}
+	p.lists[key] = list
+	return list
+}
+
+func parseStrategies(ids []string) []desync.Strategy {
 	var list []desync.Strategy
-	for _, id := range pol.Config().Bypass.Strategies {
+	for _, id := range ids {
 		s, err := desync.Parse(id)
 		if err != nil {
 			logx.Warnf("обход: стратегия пропущена: %v", err)
@@ -61,7 +88,6 @@ func (t *Tunnel) strategies(pol *policy.Engine) []desync.Strategy {
 		}
 		list = append(list, s)
 	}
-	t.parsed.Store(&parsedStrategies{pol, list})
 	return list
 }
 
@@ -75,12 +101,30 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 	st := t.cfg.Stats
 	cfg := pol.Config()
 	sel := t.cfg.Selector
-	cands := sel.Pick(key, t.strategies(pol), cfg.ForceStrategy)
+	cands := sel.Pick(key, t.strategiesFor(pol, label), cfg.ForceStrategy)
+	maxAttempts := cfg.Bypass.MaxAttempts
 	if cfg.ForceStrategy == "" {
+		// Стабильный режим: стратегия, давшая данные на этом узле, — первой;
+		// не прошедшие на узле — в конец. Если рабочая известна (на узле или
+		// в группе), попытка одна: неудачная попытка следующей стратегией
+		// показала бы DPI настоящее имя, а приложение и так переподключится.
+		// При подборе — не больше двух.
+		var nodeKnown bool
+		cands, nodeKnown = t.nodeGoodFirst(key.Net, dst, cands)
 		cands = t.orderForNode(key.Net, dst, cands)
+		// Одна попытка — только если первой идёт проверенная (рабочая группы
+		// или давшая данные на узле); иначе (рабочую на узле отложили после
+		// случайной смерти, идёт подбор) — две.
+		known, confirmed := sel.Known(key)
+		if len(cands) > 0 && (nodeKnown || (confirmed && cands[0].ID == known)) {
+			// Только сама проверенная: неприменимые попытки не тратят счётчик,
+			// и «одна попытка» иначе ушла бы следующей, непроверенной.
+			maxAttempts, cands = 1, cands[:1]
+		} else {
+			maxAttempts = min(maxAttempts, 2)
+		}
 	}
 	st.BypassConns.Add(1)
-	maxAttempts := cfg.Bypass.MaxAttempts
 	// Замер хопов (для подделок) — сразу в фоне, параллельно первым попыткам.
 	for _, c := range cands {
 		if c.NeedsHops() {
@@ -106,6 +150,44 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 		Budget:      time.Duration(cfg.Bypass.BudgetMs) * time.Millisecond,
 		MaxAttempts: maxAttempts,
 	})
+	// Все проверенные кандидаты неприменимы (обычно — число хопов до узла не
+	// замерить, а подделке оно нужно, или единственная проверенная — с
+	// подделкой): одна попытка стратегиями общего списка без подделки, в
+	// оставшееся время. Только для групп с общим списком — это их же
+	// стратегии, исходы идут в подбор как обычно. Группе со своим списком
+	// (видео) запасной заход вернул бы приёмы, показывающие DPI имя, — там RST.
+	if err != nil && ctx.Err() == nil && cfg.ForceStrategy == "" && !pol.OwnStrategies(label) && allNotApplicable(res.Attempts) {
+		var fb []desync.Strategy
+		for _, s := range t.strategiesFor(pol, policy.Label{}) {
+			if !s.HasFake() && !slices.ContainsFunc(cands, func(c desync.Strategy) bool { return c.ID == s.ID }) {
+				fb = append(fb, s)
+			}
+		}
+		fb = t.orderForNode(key.Net, dst, fb)
+		left := time.Duration(cfg.Bypass.BudgetMs)*time.Millisecond - time.Since(start)
+		if len(fb) > 0 && left > 500*time.Millisecond {
+			st.BypassFallbackGlobal.Add(1)
+			logx.Every("bypass-fallback "+key.Service+"·"+key.Group, time.Minute, logx.Info,
+				"обход [%s] %s: проверенные стратегии неприменимы (%s) → одна попытка общими без подделки",
+				who(label, app), dst, describeAttempts(res.Attempts))
+			res2, err2 := bypass.Establish(ctx, bypass.Params{
+				First: first.Raw, Hello: first.Hello,
+				Conn: res.Conn, // нетронутое соединение первой попытки (nil — переподключится)
+				Redial: func(ctx context.Context) (net.Conn, error) {
+					c, err := t.cfg.Dialer.DialTCP(ctx, dst)
+					if err == nil {
+						box.Store(c)
+					}
+					return c, err
+				},
+				Candidates:  fb,
+				Budget:      left,
+				MaxAttempts: 1,
+			})
+			res2.Attempts = append(res.Attempts, res2.Attempts...)
+			res, err = res2, err2
+		}
+	}
 	took := time.Since(start)
 	// Выводы о стратегиях — только если за время попыток не сменилась сеть
 	// и сессию не сбросили.
@@ -142,6 +224,9 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 		logx.Every("bypass-fail "+key.Service+"·"+key.Group+" "+dst.Addr().String(), 30*time.Second, logx.Info,
 			"обход [%s] %s: не удался за %d мс: %s → RST приложению (режим DIRECT: на сервер не переключаемся)",
 			who, dst, took.Milliseconds(), summary)
+		if res.Conn != nil {
+			abort(res.Conn) // нетронутое соединение (все стратегии неприменимы)
+		}
 		return nil, nil, "", "", false
 	}
 	st.BypassOK.Add(1)
@@ -369,6 +454,7 @@ func (t *Tunnel) watchBypass(w *bypassWatch, f *relay.Flow, done <-chan struct{}
 			if f.Down.Load() >= need {
 				w.confirmed.Store(true)
 				t.confirm(w.key, w.id)
+				t.markNodeGood(w.key.Net, w.dst, w.id)
 			}
 			return
 		case <-t.ctx.Done():
@@ -378,6 +464,7 @@ func (t *Tunnel) watchBypass(w *bypassWatch, f *relay.Flow, done <-chan struct{}
 			if down >= need {
 				w.confirmed.Store(true)
 				t.confirm(w.key, w.id)
+				t.markNodeGood(w.key.Net, w.dst, w.id)
 				return
 			}
 			switch {
@@ -479,6 +566,52 @@ func (t *Tunnel) orderForNode(nk string, dst netip.AddrPort, cands []desync.Stra
 		}
 	}
 	return append(good, bad...)
+}
+
+func allNotApplicable(as []bypass.Attempt) bool {
+	for _, a := range as {
+		if a.Outcome != bypass.NotApplicable {
+			return false
+		}
+	}
+	return len(as) > 0
+}
+
+// nodeGoodTTL — сколько помнить стратегию, давшую данные на узле.
+const nodeGoodTTL = 30 * time.Minute
+
+type nodeGoodEntry struct {
+	id string
+	at time.Time
+}
+
+func (t *Tunnel) markNodeGood(nk string, dst netip.AddrPort, id string) {
+	t.hopsMu.Lock()
+	defer t.hopsMu.Unlock()
+	if len(t.nodeGood) > 2048 {
+		clear(t.nodeGood)
+	}
+	t.nodeGood[nodeKey(nk, dst)] = nodeGoodEntry{id, time.Now()}
+	// Данные пошли — значит, на узле стратегия работает: снимаем отметку о
+	// случайной смерти параллельного соединения.
+	delete(t.nodeBad, nodeKey(nk, dst)+"|"+id)
+}
+
+// nodeGoodFirst ставит первой стратегию, недавно давшую данные на этом узле
+// (если она есть среди кандидатов и с тех пор там не умирала).
+func (t *Tunnel) nodeGoodFirst(nk string, dst netip.AddrPort, cands []desync.Strategy) ([]desync.Strategy, bool) {
+	t.hopsMu.Lock()
+	g, ok := t.nodeGood[nodeKey(nk, dst)]
+	t.hopsMu.Unlock()
+	if !ok || time.Since(g.at) > nodeGoodTTL || t.nodeIsBad(nk, dst, g.id) {
+		return cands, false
+	}
+	i := slices.IndexFunc(cands, func(c desync.Strategy) bool { return c.ID == g.id })
+	if i < 0 {
+		return cands, false
+	}
+	out := append([]desync.Strategy{cands[i]}, cands[:i]...)
+	return append(out, cands[i+1:]...), true
 }
 
 func (t *Tunnel) confirm(key bypass.Key, id string) {
