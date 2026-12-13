@@ -10,7 +10,7 @@ import android.os.SystemClock
 import dev.zvpn.core.CoreStats
 import dev.zvpn.core.Journal
 import dev.zvpn.core.NativeCore
-import dev.zvpn.core.SocketProtector
+import dev.zvpn.core.CoreCallbacks
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -82,6 +82,8 @@ internal object CoreSession {
             "сеть ${underlying?.let { describe(service, cm, it) } ?: "не определена"}")
 
         val dns = dnsServers(cm, underlying)
+        val netKey = NetworkKeys.of(service, cm, underlying)
+        Journal.i("сеть для обхода: ${netKey.key} (${netKey.details})")
         val pfd = try {
             buildTun(service, underlying)
         } catch (e: Exception) {
@@ -91,7 +93,13 @@ internal object CoreSession {
         }
         // Дальше fd принадлежит ядру: оно закроет его при остановке.
         val fd = pfd.detachFd()
-        val error = NativeCore.start(fd, MTU, dns, SocketProtector { service.protect(it) })
+        val owners = ConnectionOwners(service, cm)
+        val callbacks = object : CoreCallbacks {
+            override fun protect(fd: Int) = service.protect(fd)
+            override fun ownerApp(proto: Int, srcIp: String, srcPort: Int, dstIp: String, dstPort: Int) =
+                owners.ownerApp(proto, srcIp, srcPort, dstIp, dstPort)
+        }
+        val error = NativeCore.start(fd, MTU, dns, netKey.key, callbacks)
         if (error != null) {
             ParcelFileDescriptor.adoptFd(fd).close()
             Journal.e("ядро не запустилось: $error")
@@ -118,13 +126,15 @@ internal object CoreSession {
         val changed = net != network
         network = net
         if (net == null) {
-            NativeCore.networkChanged(emptyList(), reset = true)
+            NativeCore.networkChanged(emptyList(), reset = true, netKey = "none")
             Journal.i("сеть потеряна → соединения оборваны, новые не пройдут, пока сеть не появится")
             return
         }
         val dns = dnsServers(cm, net)
+        val netKey = NetworkKeys.of(service, cm, net)
         // Соединения рвём только при смене самой сети, а не её свойств (например, «проверена»).
-        NativeCore.networkChanged(dns, reset = changed)
+        NativeCore.networkChanged(dns, reset = changed, netKey = netKey.key)
+        if (changed) Journal.i("сеть для обхода: ${netKey.key} (${netKey.details})")
         Journal.i(if (changed) "сеть сменилась: $desc → новые соединения через неё, DNS $dns" else "сеть: $desc")
     }
 

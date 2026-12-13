@@ -48,6 +48,11 @@ func Abort(c net.Conn) {
 type Flow struct {
 	Up, Down         atomic.Int64 // байт приложение → сервер и обратно
 	LastUp, LastDown atomic.Int64 // UnixNano последней передачи в каждую сторону
+	UpPkts, DownPkts atomic.Int64 // датаграмм (только UDP)
+	// FirstUpAt — UnixNano первой датаграммы приложения; FirstUpByte — её первый
+	// байт (+1, 0 — не было): по нему видно длинный заголовок QUIC Initial.
+	FirstUpAt   atomic.Int64
+	FirstUpByte atomic.Int32
 }
 
 // LastActivity — время последней передачи в любую сторону.
@@ -60,6 +65,9 @@ type Opts struct {
 	Flow          *Flow           // может быть nil
 	Up, Down      []*atomic.Int64 // общие счётчики (всего, по маршруту)
 	HalfCloseIdle time.Duration   // 0 — не ограничивать
+	// PrefixUp — байты приложения, уже прочитанные до relay (первый пакет):
+	// отправляются серверу первыми. PrefixDown — так же байты сервера для приложения.
+	PrefixUp, PrefixDown []byte
 }
 
 // Result — итог пересылки для журнала.
@@ -75,6 +83,7 @@ type direction struct {
 	last     *atomic.Int64
 	bytes    *atomic.Int64
 	counters []*atomic.Int64
+	pkts     *atomic.Int64 // только UDP
 }
 
 // TCP копирует данные в обе стороны до конца обоих направлений.
@@ -167,9 +176,19 @@ func TCP(client, remote net.Conn, o Opts) Result {
 		}
 	}
 
+	up := direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts}
+	down := direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts}
+	// Сначала байты, прочитанные до relay: ответ сервера приложению, затем
+	// первый пакет приложения серверу.
+	if !writePrefix(client, o.PrefixDown, down) {
+		fail(SideApp, errPrefix)
+	} else if !writePrefix(remote, o.PrefixUp, up) {
+		fail(SideServer, errPrefix)
+	}
+
 	wg.Add(2)
-	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up}, remote, client, SideServer)
-	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down}, client, remote, SideApp)
+	go pipe(up, remote, client, SideServer)
+	go pipe(down, client, remote, SideApp)
 	wg.Wait()
 	mu.Lock()
 	failed = true // сторож больше ничего не меняет
@@ -184,6 +203,23 @@ func TCP(client, remote net.Conn, o Opts) Result {
 		out.Err, out.ErrSide = nil, ""
 	}
 	return out
+}
+
+var errPrefix = errors.New("write of already-read bytes failed")
+
+func writePrefix(dst net.Conn, b []byte, d direction) bool {
+	if len(b) == 0 {
+		return true
+	}
+	n, err := dst.Write(b)
+	if n > 0 {
+		d.last.Store(time.Now().UnixNano())
+		d.bytes.Add(int64(n))
+		for _, c := range d.counters {
+			c.Add(int64(n))
+		}
+	}
+	return err == nil
 }
 
 // copyCounting копирует src → dst; rerr — ошибка чтения (кроме EOF), werr — записи.
@@ -262,15 +298,20 @@ func UDP(client, remote net.Conn, idle time.Duration, o Opts) Result {
 				fail(dstSide, err)
 				return
 			}
+			if d.name == SideApp && d.pkts.Load() == 0 && n > 0 {
+				flow.FirstUpAt.Store(time.Now().UnixNano())
+				flow.FirstUpByte.Store(int32(buf[0]) + 1)
+			}
 			d.bytes.Add(int64(n))
+			d.pkts.Add(1)
 			for _, c := range d.counters {
 				c.Add(int64(n))
 			}
 		}
 	}
 	wg.Add(2)
-	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up}, remote, client, SideServer)
-	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down}, client, remote, SideApp)
+	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts}, remote, client, SideServer)
+	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts}, client, remote, SideApp)
 	wg.Wait()
 
 	res.Up, res.Down = flow.Up.Load(), flow.Down.Load()

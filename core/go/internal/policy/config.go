@@ -1,0 +1,245 @@
+// Package policy — настройки сервисов и маршрутов, метка соединения
+// (какой сервис и группа) и решение, куда его направить.
+//
+// Умолчания живут здесь (Default, DefaultsVersion). Приложение хранит только
+// правки пользователя (Overrides) и сливает их с текущими умолчаниями — так
+// новые умолчания доходят до уже установленного приложения, а правки сохраняются.
+package policy
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+)
+
+// Mode — режим работы из ТЗ.
+type Mode string
+
+const (
+	ModeDirect    Mode = "direct"    // «Обход»: напрямую, без сервера
+	ModeWireGuard Mode = "wireguard" // всё через сервер
+	ModeAuto      Mode = "auto"      // сервисы с обходом напрямую, при неудаче и остальное — через сервер
+)
+
+// Route — маршрут сервиса.
+type Route string
+
+const (
+	RouteDirect Route = "direct" // напрямую, без обхода
+	RouteBypass Route = "bypass" // напрямую с обходом DPI
+	RouteBlock  Route = "block"  // отклонять
+	RouteWG     Route = "wg"     // через WireGuard (в режиме DIRECT — напрямую)
+)
+
+// QUIC — что делать с UDP/443 группы.
+type QUIC string
+
+const (
+	QUICAllow  QUIC = "allow"  // пропускать
+	QUICReject QUIC = "reject" // отвечать ICMP unreachable: приложение быстро уходит на TCP
+	QUICDrop   QUIC = "drop"   // молча отбрасывать
+	// QUICFake — пропускать, но перед первой датаграммой потока отправить
+	// подделку — QUIC Initial с именем www.google.com: DPI разбирает первым его,
+	// а не настоящий Initial с именем сайта.
+	QUICFake QUIC = "fake"
+)
+
+// Group — часть сервиса со своими доменами и правилом QUIC
+// (у YouTube: video — googlevideo, api, img).
+type Group struct {
+	ID      string   `json:"id"`
+	Domains []string `json:"domains"`
+	QUIC    QUIC     `json:"quic"`
+}
+
+// Service — сервис из списка ТЗ («серверы, ключи, список сервисов и параметры
+// обхода задаются настройками»).
+//
+// Сервис определяется сначала по приложению, открывшему соединение (Apps —
+// имена пакетов Android; UID соединения сообщает система), затем по имени
+// сайта (SNI или DNS) и в последнюю очередь по сетям (CIDRs). Группа внутри
+// сервиса — всегда по имени сайта; соединение приложения к сайту вне групп
+// получает группу OtherGroup.
+//
+// Правила доменов: «youtube.com» — сам домен и поддомены; «^youtube.com» —
+// только сам домен; «!m.youtube.com» — исключение (домен и поддомены не
+// относятся к сервису, даже если подходят под другое правило).
+type Service struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Enabled      bool     `json:"enabled"`
+	Route        Route    `json:"route"`
+	Apps         []string `json:"apps,omitempty"`
+	Groups       []Group  `json:"groups"`
+	CIDRs        []string `json:"cidrs,omitempty"`
+	ExcludeHosts []string `json:"excludeHosts,omitempty"` // долгие опросы: не следить за зависанием
+}
+
+// Bypass — параметры модуля обхода (этап 3). Пороги детекторов добавятся там же.
+type Bypass struct {
+	Strategies    []string `json:"strategies"`    // по порядку проверки, ID стратегий
+	BudgetMs      int      `json:"budgetMs"`      // бюджет на установку одного соединения
+	MaxAttempts   int      `json:"maxAttempts"`   // попыток на соединение
+	SniffPorts    []int    `json:"sniffPorts"`    // где читать первый пакет приложения
+	FirstReadMs   int      `json:"firstReadMs"`   // сколько ждать конца первого пакета
+	MaxFirstBytes int      `json:"maxFirstBytes"` // предел первого пакета
+}
+
+// Config — полные настройки (умолчания + правки).
+type Config struct {
+	DefaultsVersion int       `json:"defaultsVersion"`
+	Mode            Mode      `json:"mode"`
+	DefaultRoute    Route     `json:"defaultRoute"` // для соединений без метки сервиса
+	Services        []Service `json:"services"`
+	Bypass          Bypass    `json:"bypass"`
+	// ForceStrategy — отладка: одна стратегия для всех соединений с обходом.
+	// Только в памяти, в JSON не сохраняется.
+	ForceStrategy string `json:"-"`
+}
+
+func (c Config) JSON() []byte {
+	b, _ := json.MarshalIndent(c, "", "  ")
+	return b
+}
+
+// Validate проверяет настройки. wgAvailable — настроен ли WireGuard (этап 5):
+// без него режимы WIREGUARD и AUTO запрещены.
+func (c Config) Validate(wgAvailable bool) error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	switch c.Mode {
+	case ModeDirect:
+	case ModeWireGuard, ModeAuto:
+		if !wgAvailable {
+			add("режим %s требует настроенный WireGuard", c.Mode)
+		}
+	default:
+		add("неизвестный режим %q", c.Mode)
+	}
+	if !validRoute(c.DefaultRoute) || c.DefaultRoute == RouteBypass {
+		add("неверный маршрут по умолчанию %q", c.DefaultRoute)
+	}
+	ids := map[string]bool{}
+	for _, s := range c.Services {
+		if s.ID == "" || ids[s.ID] {
+			add("сервис: пустой или повторяющийся id %q", s.ID)
+		}
+		ids[s.ID] = true
+		if !validRoute(s.Route) {
+			add("сервис %s: неверный маршрут %q", s.ID, s.Route)
+		}
+		gids := map[string]bool{}
+		for _, g := range s.Groups {
+			if g.ID == "" || gids[g.ID] {
+				add("сервис %s: пустой или повторяющийся id группы %q", s.ID, g.ID)
+			}
+			gids[g.ID] = true
+			if g.QUIC != QUICAllow && g.QUIC != QUICReject && g.QUIC != QUICDrop && g.QUIC != QUICFake {
+				add("сервис %s/%s: неверное правило QUIC %q", s.ID, g.ID, g.QUIC)
+			}
+			for _, d := range g.Domains {
+				if _, _, err := parseRule(d); err != nil {
+					add("сервис %s/%s: %v", s.ID, g.ID, err)
+				}
+			}
+		}
+		for _, a := range s.Apps {
+			if !validPackage(a) {
+				add("сервис %s: неверное имя пакета %q", s.ID, a)
+			}
+		}
+		for _, p := range s.CIDRs {
+			if _, err := netip.ParsePrefix(p); err != nil {
+				add("сервис %s: неверная сеть %q", s.ID, p)
+			}
+		}
+	}
+	b := c.Bypass
+	if b.BudgetMs < 200 || b.BudgetMs > 10000 {
+		add("bypass.budgetMs вне 200..10000: %d", b.BudgetMs)
+	}
+	if b.MaxAttempts < 1 || b.MaxAttempts > 10 {
+		add("bypass.maxAttempts вне 1..10: %d", b.MaxAttempts)
+	}
+	if b.FirstReadMs < 10 || b.FirstReadMs > 2000 {
+		add("bypass.firstReadMs вне 10..2000: %d", b.FirstReadMs)
+	}
+	if b.MaxFirstBytes < 1024 || b.MaxFirstBytes > 64<<10 {
+		add("bypass.maxFirstBytes вне 1024..65536: %d", b.MaxFirstBytes)
+	}
+	for _, p := range b.SniffPorts {
+		if p < 1 || p > 65535 {
+			add("bypass.sniffPorts: неверный порт %d", p)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func validRoute(r Route) bool {
+	return r == RouteDirect || r == RouteBypass || r == RouteBlock || r == RouteWG
+}
+
+// parseRule разбирает правило домена: префикс «^» — без поддоменов, «!» — исключение.
+func parseRule(rule string) (domain string, kind ruleKind, err error) {
+	r := strings.ToLower(strings.TrimSpace(rule))
+	kind = ruleSuffix
+	switch {
+	case strings.HasPrefix(r, "^"):
+		kind, r = ruleExact, r[1:]
+	case strings.HasPrefix(r, "!"):
+		kind, r = ruleExclude, r[1:]
+	}
+	r = strings.TrimSuffix(r, ".")
+	if !validDomain(r) {
+		return "", kind, fmt.Errorf("неверный домен %q", rule)
+	}
+	return r, kind, nil
+}
+
+func validDomain(d string) bool {
+	if d == "" || len(d) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(d, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// validPackage: имя пакета Android, например com.google.android.youtube.
+func validPackage(p string) bool {
+	if p == "" || len(p) > 255 || !strings.Contains(p, ".") {
+		return false
+	}
+	for _, part := range strings.Split(p, ".") {
+		if part == "" {
+			return false
+		}
+		for i, c := range part {
+			ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || (i > 0 && c >= '0' && c <= '9')
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Parse читает полный конфиг из JSON и проверяет его.
+func Parse(b []byte, wgAvailable bool) (Config, error) {
+	var c Config
+	if err := json.Unmarshal(b, &c); err != nil {
+		return Config{}, fmt.Errorf("настройки: %w", err)
+	}
+	return c, c.Validate(wgAvailable)
+}

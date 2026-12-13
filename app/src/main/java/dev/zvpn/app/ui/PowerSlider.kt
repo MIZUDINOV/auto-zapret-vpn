@@ -1,12 +1,7 @@
 package dev.zvpn.app.ui
 
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
@@ -175,14 +170,19 @@ fun PowerSlider(
     }
 }
 
-/** Круг в выключенном состоянии; «печенье» Material Expressive, медленно вращающееся, когда VPN работает. */
+/**
+ * Круг в выключенном состоянии; «печенье» Material Expressive, когда VPN работает.
+ * При подключении печенье один раз доворачивается на одну «дольку» и замирает:
+ * бесконечное вращение перерисовывало экран 60 раз в секунду и стоило ~40 % ядра.
+ */
 @Composable
 private fun ThumbBackground(connected: Boolean, color: Color) {
     if (connected) {
-        val rotation by rememberInfiniteTransition(label = "thumbSpin").animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(tween(durationMillis = 16_000, easing = LinearEasing)),
+        var target by remember { mutableFloatStateOf(0f) }
+        LaunchedEffect(Unit) { target = 40f }
+        val rotation by animateFloatAsState(
+            targetValue = target,
+            animationSpec = MaterialTheme.motionScheme.slowSpatialSpec(),
             label = "thumbRotation",
         )
         val cookie = MaterialShapes.Cookie9Sided.toShape()

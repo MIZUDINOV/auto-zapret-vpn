@@ -6,9 +6,18 @@ import java.io.File
 import java.util.TimeZone
 import org.json.JSONObject
 
-/** Вызывает VpnService.protect(fd), чтобы сокет ядра шёл мимо нашего же VPN. */
-fun interface SocketProtector {
+/**
+ * Вызовы ядра в Kotlin-часть. Методы вызываются из потоков ядра по имени через JNI.
+ */
+interface CoreCallbacks {
+    /** VpnService.protect(fd): сокет ядра идёт мимо нашего же VPN. */
     fun protect(fd: Int): Boolean
+
+    /**
+     * Имя пакета приложения, открывшего соединение (по UID от системы), или null.
+     * [proto] — 6 (TCP) или 17 (UDP); src — адрес приложения внутри VPN, dst — сервер.
+     */
+    fun ownerApp(proto: Int, srcIp: String, srcPort: Int, dstIp: String, dstPort: Int): String?
 }
 
 /** Счётчики ядра (см. core/go/internal/stats). */
@@ -100,19 +109,33 @@ object NativeCore {
      * Запускает ядро на TUN-fd (после detachFd() ядро владеет fd и закроет его само).
      * [dns] — DNS-серверы текущей сети. Возвращает null при успехе или текст ошибки.
      */
-    fun start(tunFd: Int, mtu: Int, dns: List<String>, protector: SocketProtector): String? =
-        nativeStart(tunFd, mtu, dns.joinToString(","), protector)
+    fun start(tunFd: Int, mtu: Int, dns: List<String>, netKey: String, callbacks: CoreCallbacks): String? =
+        nativeStart(tunFd, mtu, dns.joinToString(","), netKey, callbacks)
 
     /**
      * Физическая сеть сменилась: новые DNS-серверы; при [reset] ядро обрывает все
      * соединения, чтобы приложения сразу переподключились через новую сеть.
      */
-    fun networkChanged(dns: List<String>, reset: Boolean) = nativeNetworkChanged(dns.joinToString(","), reset)
+    fun networkChanged(dns: List<String>, reset: Boolean, netKey: String) =
+        nativeNetworkChanged(dns.joinToString(","), reset, netKey)
+
+    /** Забыть все подобранные стратегии обхода (подбор заново). */
+    fun forgetStrategies() = nativeForgetStrategies()
+
+    /**
+     * Правки настроек (JSON policy.Overrides) поверх умолчаний ядра. Применяются сразу,
+     * в том числе к работающему VPN. Возвращает null или текст ошибки (настройки прежние).
+     */
+    fun configure(overridesJson: String, wireGuardAvailable: Boolean = false): String? =
+        nativeConfigure(overridesJson, wireGuardAvailable)
 
     /** Останавливает ядро: обрывает соединения и закрывает TUN-fd. Блокирует до ~3 с. */
     fun stop() = nativeStop()
 
     fun stats(): CoreStats = CoreStats.parse(nativeStats())
+
+    /** Счётчики ядра как есть (JSON) — для отладки и замеров. */
+    fun statsJson(): String = nativeStats()
 
     /** Записи журнала с номером больше [since] (не больше [max] последних). */
     fun journal(since: Long, max: Int = 500): List<JournalEntry> =
@@ -137,8 +160,10 @@ object NativeCore {
     @JvmStatic private external fun nativeInit(dir: String, tzOffsetSec: Int): String?
     @JvmStatic private external fun nativeSetLogLevel(level: Int)
     @JvmStatic private external fun nativeLog(level: Int, msg: String)
-    @JvmStatic private external fun nativeStart(fd: Int, mtu: Int, dns: String, protector: SocketProtector): String?
-    @JvmStatic private external fun nativeNetworkChanged(dns: String, reset: Boolean)
+    @JvmStatic private external fun nativeStart(fd: Int, mtu: Int, dns: String, netKey: String, callbacks: CoreCallbacks): String?
+    @JvmStatic private external fun nativeNetworkChanged(dns: String, reset: Boolean, netKey: String)
+    @JvmStatic private external fun nativeForgetStrategies()
+    @JvmStatic private external fun nativeConfigure(overrides: String, wg: Boolean): String?
     @JvmStatic private external fun nativeStop()
     @JvmStatic private external fun nativeStats(): String
     @JvmStatic private external fun nativeJournal(since: Long, max: Int): String

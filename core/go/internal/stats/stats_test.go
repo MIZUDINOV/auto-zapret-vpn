@@ -43,7 +43,20 @@ func TestCounters(t *testing.T) {
 	c.DialError(ErrProtect)
 	c.BytesUp.Add(10)
 	s := c.Snapshot()
-	if s.DialTimeout != 1 || s.DialProtect != 1 || s.BytesUp != 10 {
+	if s["dialTimeout"] != 1 || s["dialProtect"] != 1 || s["bytesUp"] != 10 {
 		t.Fatalf("snapshot %+v", s)
+	}
+}
+
+func TestSnapshotHasEveryCounter(t *testing.T) {
+	var c Counters
+	s := c.Snapshot()
+	for _, k := range []string{"quicRejected", "quicFallbacks", "dnsTypeA", "dnsTypeAAAA", "tcpTotal", "echSeen", "ownerUnknown", "blocked", "halfCloseIdles", "dnsBlockedByResolver"} {
+		if _, ok := s[k]; !ok {
+			t.Errorf("snapshot lacks %q", k)
+		}
+	}
+	if camel("QUICRejected") != "quicRejected" || camel("DNSTypeA") != "dnsTypeA" || camel("BytesUp") != "bytesUp" || camel("ECHSeen") != "echSeen" {
+		t.Fatal("camel")
 	}
 }

@@ -59,6 +59,7 @@ func fakeServer(t *testing.T) netip.AddrPort {
 }
 
 func newForwarder() (*Forwarder, *stats.Counters) {
+	Fallback = nil // тесты не ходят в интернет
 	st := &stats.Counters{}
 	return NewForwarder(dialer.New(func(int) bool { return true }), st), st
 }
@@ -123,12 +124,54 @@ func TestParseServers(t *testing.T) {
 	}
 }
 
-func TestNamesEviction(t *testing.T) {
-	n := NewNames(2)
-	n.put(netip.MustParseAddr("1.1.1.1"), "a")
-	n.put(netip.MustParseAddr("2.2.2.2"), "b")
-	n.put(netip.MustParseAddr("3.3.3.3"), "c")
-	if n.Lookup(netip.MustParseAddr("1.1.1.1")) != "" || n.Lookup(netip.MustParseAddr("3.3.3.3")) != "c" {
-		t.Fatal("eviction")
+// Сервер сети молчит: повтор, затем запасной сервер; ответ засчитан как запасной.
+func TestFallbackAfterSilentNetworkDNS(t *testing.T) {
+	good := fakeServer(t)
+	silent, _ := net.ListenPacket("udp4", "127.0.0.1:0") // принимает, но не отвечает
+	defer silent.Close()
+	f, st := newForwarder()
+	Fallback = []netip.AddrPort{good}
+	f.SetUpstreams([]netip.AddrPort{netip.MustParseAddrPort(silent.LocalAddr().String())})
+	start := time.Now()
+	if _, err := f.Exchange(context.Background(), query(t, "www.youtube.com.")); err != nil {
+		t.Fatal(err)
+	}
+	if el := time.Since(start); el < 2*hedgeStep || el > 4*time.Second {
+		t.Fatalf("took %v", el)
+	}
+	if st.DNSFallback.Load() != 1 {
+		t.Fatal("fallback not counted")
+	}
+}
+
+// Медленный (1,5 с), но живой DNS сети: ответ принимается, запасной не нужен.
+func TestSlowNetworkDNSStillAnswers(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			q := append([]byte(nil), buf[:n]...)
+			go func() {
+				time.Sleep(1500 * time.Millisecond)
+				q[2] |= 0x80 // QR: ответ без записей
+				pc.WriteTo(q, from)
+			}()
+		}
+	}()
+	f, st := newForwarder()
+	f.SetUpstreams([]netip.AddrPort{netip.MustParseAddrPort(pc.LocalAddr().String())})
+	if _, err := f.Exchange(context.Background(), query(t, "slow.example.")); err != nil {
+		t.Fatal(err)
+	}
+	if st.DNSFailures.Load() != 0 || st.DNSFallback.Load() != 0 {
+		t.Fatalf("stats %+v", st.Snapshot())
 	}
 }

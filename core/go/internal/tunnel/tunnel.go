@@ -8,7 +8,6 @@ package tunnel
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -16,7 +15,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -25,11 +23,12 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
-	"gvisor.dev/gvisor/pkg/waiter"
 
+	"dev.zvpn/core/internal/bypass"
 	"dev.zvpn/core/internal/dialer"
 	"dev.zvpn/core/internal/dns"
 	"dev.zvpn/core/internal/logx"
+	"dev.zvpn/core/internal/policy"
 	"dev.zvpn/core/internal/relay"
 	"dev.zvpn/core/internal/stats"
 )
@@ -57,17 +56,27 @@ type Config struct {
 	Stats   *stats.Counters
 	DNS     *dns.Forwarder
 	DNSAddr netip.Addr // виртуальный адрес DNS внутри VPN (Builder.addDnsServer)
+	// Policy — текущие настройки сервисов и маршрутов; меняется целиком без перезапуска.
+	Policy *atomic.Pointer[policy.Engine]
+	// Owner сообщает имя пакета приложения, открывшего соединение (по UID из
+	// системы), или "". Может быть nil. Вызов — межпроцессный, до ~1 мс.
+	Owner func(proto policy.Proto, src, dst netip.AddrPort) string
+	// Selector — подбор и кэш стратегий обхода (живёт дольше туннеля); nil — без обхода.
+	Selector *bypass.Selector
+	// NetKey — ключ текущей сети для кэша стратегий.
+	NetKey func() string
 }
 
 // session — одно соединение приложения; реестр нужен, чтобы оборвать все
 // соединения при смене сети, а позже — для поиска зависших.
 type session struct {
-	proto string
-	dst   netip.AddrPort
-	start time.Time
-	flow  relay.Flow
-	reset atomic.Pointer[string] // причина принудительного обрыва
-	abort func()
+	proto   string
+	dst     netip.AddrPort
+	start   time.Time
+	flow    relay.Flow
+	reset   atomic.Pointer[string] // причина принудительного обрыва
+	service atomic.Pointer[string] // id сервиса по последней метке (для сброса по сервису)
+	abort   func()
 }
 
 type Tunnel struct {
@@ -79,6 +88,25 @@ type Tunnel struct {
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
+
+	// SniffOff — отладка: не читать первый пакет (A/B-сравнение задержки).
+	SniffOff atomic.Bool
+
+	rejectMu sync.Mutex
+	rejected map[flowKey]flowVerdict // UDP-потоки с принятым решением (QUIC reject/drop)
+	// quicRejectAt — время первого отказа QUIC по адресу (замер отката на TCP).
+	quicRejectAt map[netip.Addr]time.Time
+	hopsMu       sync.Mutex
+	hopsCache    map[string]*hopEntry // «сеть|подсеть» → число хопов (TTL подделки)
+	nodeBad      map[string]time.Time // «сеть|подсеть|стратегия» → до какого времени не начинать с неё
+
+	ownerSem chan struct{} // ограничение одновременных запросов «чьё соединение»
+
+	// policyGen растёт при каждой смене настроек: обработчик, начавший работу
+	// со старыми настройками, не запоминает решение, принятое по ним.
+	policyGen atomic.Uint64
+
+	parsed atomic.Pointer[parsedStrategies] // разобранные стратегии текущих настроек
 }
 
 func Start(cfg Config) (*Tunnel, error) {
@@ -116,7 +144,7 @@ func Start(cfg Config) (*Tunnel, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}}
+	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, ownerSem: make(chan struct{}, ownerSlots)}
 
 	tcpFwd := tcp.NewForwarder(s, 0, tcpMaxInFlight, t.handleTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
@@ -124,6 +152,7 @@ func Start(cfg Config) (*Tunnel, error) {
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
 
 	logx.Infof("ядро: туннель запущен (MTU %d, DNS %s → %v)", cfg.MTU, cfg.DNSAddr, cfg.DNS.Upstreams())
+	logx.Infof("настройки: %s", cfg.Policy.Load().Summary())
 	return t, nil
 }
 
@@ -148,23 +177,6 @@ func tuneTCP(s *stack.Stack) error {
 // dstOf — адрес сервера, к которому обращается приложение (для стека он «локальный»).
 func dstOf(id stack.TransportEndpointID) netip.AddrPort {
 	return netip.AddrPortFrom(id.Local.Addr().Unmap(), id.Local.Port())
-}
-
-// label — «www.youtube.com 142.251.152.4:443» для журнала.
-func (t *Tunnel) label(dst netip.AddrPort) string {
-	if name := t.cfg.DNS.Names().Lookup(dst.Addr()); name != "" {
-		return name + " " + dst.String()
-	}
-	return dst.String()
-}
-
-// groupKey — по чему сворачивать одинаковые ошибки: по имени сайта (у сайта
-// может быть много адресов), а если имя неизвестно — по IP.
-func (t *Tunnel) groupKey(dst netip.AddrPort) string {
-	if name := t.cfg.DNS.Names().Lookup(dst.Addr()); name != "" {
-		return name
-	}
-	return dst.Addr().String()
 }
 
 // enter регистрирует новый обработчик; false — туннель уже останавливается.
@@ -192,199 +204,6 @@ func (t *Tunnel) untrack(s *session) {
 	t.mu.Lock()
 	delete(t.sessions, s)
 	t.mu.Unlock()
-}
-
-// appConn — соединение приложения внутри стека; Abort отправляет ему RST.
-type appConn struct {
-	*gonet.TCPConn
-	ep tcpip.Endpoint
-}
-
-func (c appConn) Abort() { c.ep.Abort() }
-
-// handleTCP вызывается gVisor в отдельной горутине на каждый новый SYN.
-// Сначала подключаемся к серверу и только потом принимаем соединение
-// приложения: если сервер недоступен, приложение сразу получает RST.
-func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
-	if !t.enter() {
-		r.Complete(true)
-		return
-	}
-	defer t.wg.Done()
-	dst := dstOf(r.ID())
-	defer logx.Recover("tcp " + dst.String())
-
-	st := t.cfg.Stats
-	start := time.Now()
-	route := "напрямую"
-
-	var (
-		remote net.Conn
-		err    error
-	)
-	if dst.Addr() == t.cfg.DNSAddr {
-		if dst.Port() != 53 {
-			// DNS-over-TLS (853) к виртуальному DNS: отказываем сразу, Android
-			// перейдёт на обычный DNS вместо ожидания таймаута.
-			r.Complete(true)
-			return
-		}
-		var up netip.AddrPort
-		remote, up, err = t.cfg.DNS.DialTCP(t.ctx)
-		route = "DNS через TCP → " + up.String()
-	} else {
-		remote, err = t.cfg.Dialer.DialTCP(t.ctx, dst)
-	}
-	if err != nil {
-		reason := st.DialError(err)
-		if reason != "canceled" {
-			logx.Every("tcp-fail "+reason+" "+t.groupKey(dst), dialLogEvery, logx.Info,
-				"tcp %s: не подключается (%s) за %d мс → RST приложению",
-				t.label(dst), reason, time.Since(start).Milliseconds())
-		}
-		r.Complete(true)
-		return
-	}
-	connectMs := time.Since(start).Milliseconds()
-
-	var wq waiter.Queue
-	ep, terr := r.CreateEndpoint(&wq)
-	if terr != nil {
-		// Приложение уже бросило это соединение (например, подключилось по
-		// другому адресу раньше) — штатная ситуация.
-		st.AppAbandoned.Add(1)
-		logx.Debugf("tcp %s: приложение не дождалось подключения (%v)", t.label(dst), terr)
-		remote.Close()
-		r.Complete(true)
-		return
-	}
-	r.Complete(false)
-	client := appConn{gonet.NewTCPConn(&wq, ep), ep}
-
-	sess := &session{proto: "tcp", dst: dst, start: start}
-	sess.abort = func() { relay.Abort(client); relay.Abort(remote) }
-	if !t.track(sess) {
-		sess.abort()
-		return
-	}
-	defer t.untrack(sess)
-
-	st.TCPTotal.Add(1)
-	st.TCPActive.Add(1)
-	res := relay.TCP(client, remote, relay.Opts{
-		Flow:          &sess.flow,
-		Up:            []*atomic.Int64{&st.BytesUp, &st.DirectUp},
-		Down:          []*atomic.Int64{&st.BytesDown, &st.DirectDown},
-		HalfCloseIdle: halfCloseIdle,
-	})
-	st.TCPActive.Add(-1)
-
-	end := endReason(res, sess)
-	if res.Err == relay.ErrHalfCloseIdle {
-		st.HalfCloseIdles.Add(1)
-	}
-	logx.Infof("tcp %s %s: подкл. %d мс, ↑%s ↓%s, %s, %s",
-		t.label(dst), route, connectMs, size(res.Up), size(res.Down),
-		time.Since(start).Round(100*time.Millisecond), end)
-}
-
-// endReason — чем закончилось соединение, для журнала.
-func endReason(res relay.Result, s *session) string {
-	if r := s.reset.Load(); r != nil {
-		return "оборвано: " + *r
-	}
-	switch {
-	case res.Err == relay.ErrHalfCloseIdle:
-		return "закрыто: простой после полузакрытия"
-	case res.Err != nil && res.ErrSide == relay.SideServer:
-		return fmt.Sprintf("ошибка со стороны сервера: %v", res.Err)
-	case res.Err != nil:
-		return fmt.Sprintf("ошибка со стороны приложения: %v", res.Err)
-	case res.FirstEOF == relay.SideServer:
-		return "закрыл сервер"
-	default:
-		return "закрыло приложение"
-	}
-}
-
-// handleUDP вызывается синхронно из обработки пакета, поэтому подключение
-// уходит в отдельную горутину.
-func (t *Tunnel) handleUDP(r *udp.ForwarderRequest) bool {
-	dst := dstOf(r.ID())
-	if dst.Addr() == t.cfg.DNSAddr && dst.Port() != 53 {
-		return false
-	}
-	if !t.enter() {
-		return false
-	}
-
-	var wq waiter.Queue
-	ep, terr := r.CreateEndpoint(&wq)
-	if terr != nil {
-		logx.Warnf("udp %s: CreateEndpoint: %v", dst, terr)
-		t.wg.Done()
-		return true
-	}
-	client := gonet.NewUDPConn(&wq, ep)
-
-	if dst.Addr() == t.cfg.DNSAddr {
-		go func() {
-			defer t.wg.Done()
-			defer logx.Recover("dns")
-			t.cfg.DNS.ServeUDP(t.ctx, client, dnsIdle)
-		}()
-		return true
-	}
-
-	go func() {
-		defer t.wg.Done()
-		defer logx.Recover("udp " + dst.String())
-		st := t.cfg.Stats
-		start := time.Now()
-		remote, err := t.cfg.Dialer.DialUDP(t.ctx, dst)
-		if err != nil {
-			reason := st.DialError(err)
-			if reason != "canceled" {
-				logx.Every("udp-fail "+reason+" "+t.groupKey(dst), dialLogEvery, logx.Info,
-					"udp %s: не открывается (%s)", t.label(dst), reason)
-			}
-			client.Close()
-			return
-		}
-		sess := &session{proto: "udp", dst: dst, start: start}
-		sess.abort = func() { client.Close(); remote.Close() }
-		if !t.track(sess) {
-			sess.abort()
-			return
-		}
-		defer t.untrack(sess)
-
-		st.UDPTotal.Add(1)
-		st.UDPActive.Add(1)
-		res := relay.UDP(client, remote, udpIdle, relay.Opts{
-			Flow: &sess.flow,
-			Up:   []*atomic.Int64{&st.BytesUp, &st.DirectUp},
-			Down: []*atomic.Int64{&st.BytesDown, &st.DirectDown},
-		})
-		st.UDPActive.Add(-1)
-
-		end := "закрыто по простою"
-		if r := sess.reset.Load(); r != nil {
-			end = "оборвано: " + *r
-		} else if res.Err != nil {
-			end = fmt.Sprintf("ошибка: %v", res.Err)
-		}
-		// Короткие UDP-обмены (NTP, STUN) не засоряют журнал.
-		lvl := logx.Info
-		if res.Up+res.Down < 4<<10 {
-			lvl = logx.Debug
-		}
-		if logx.Enabled(lvl) {
-			logx.Emit(lvl, "core", fmt.Sprintf("udp %s напрямую: ↑%s ↓%s, %s, %s",
-				t.label(dst), size(res.Up), size(res.Down), time.Since(start).Round(100*time.Millisecond), end))
-		}
-	}()
-	return true
 }
 
 // ResetConnections обрывает все соединения приложений (RST), чтобы они сразу
@@ -434,4 +253,14 @@ func size(b int64) string {
 	default:
 		return fmt.Sprintf("%d Б", b)
 	}
+}
+
+func (t *Tunnel) netKey() string {
+	if t.cfg.NetKey == nil {
+		return "unknown"
+	}
+	if k := t.cfg.NetKey(); k != "" {
+		return k
+	}
+	return "unknown"
 }

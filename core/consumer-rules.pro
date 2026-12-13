@@ -3,8 +3,9 @@
     native <methods>;
 }
 
-# JNI вызывает protect(int) у объекта SocketProtector по имени
--keep interface dev.zvpn.core.SocketProtector { *; }
--keepclassmembers class * implements dev.zvpn.core.SocketProtector {
+# JNI вызывает protect(int) и ownerApp(...) у объекта CoreCallbacks по имени
+-keep interface dev.zvpn.core.CoreCallbacks { *; }
+-keepclassmembers class * implements dev.zvpn.core.CoreCallbacks {
     boolean protect(int);
+    java.lang.String ownerApp(int, java.lang.String, int, java.lang.String, int);
 }

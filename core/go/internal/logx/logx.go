@@ -58,10 +58,10 @@ func init() {
 	minLevel.Store(int32(Info))
 }
 
-func SetSinks(s ...Sink)    { sinks.Store(&s) }
-func SetLevel(l Level)      { minLevel.Store(int32(l)) }
-func Enabled(l Level) bool  { return int32(l) >= minLevel.Load() }
-func CurrentLevel() Level   { return Level(minLevel.Load()) }
+func SetSinks(s ...Sink)   { sinks.Store(&s) }
+func SetLevel(l Level)     { minLevel.Store(int32(l)) }
+func Enabled(l Level) bool { return int32(l) >= minLevel.Load() }
+func CurrentLevel() Level  { return Level(minLevel.Load()) }
 
 // Emit пишет запись от источника src (используется и для сообщений Kotlin-части).
 func Emit(l Level, src, msg string) {

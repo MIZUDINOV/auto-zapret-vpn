@@ -156,3 +156,31 @@ func TestUDPIdleTimeout(t *testing.T) {
 		t.Fatalf("counters up=%d down=%d", up.Load(), down.Load())
 	}
 }
+
+// Байты, прочитанные до relay, уходят первыми и учитываются в счётчиках.
+func TestTCPPrefixes(t *testing.T) {
+	app, client := tcpPair(t)
+	remote, server := tcpPair(t)
+	var up, down atomic.Int64
+	done := make(chan Result, 1)
+	go func() {
+		done <- TCP(client, remote, Opts{PrefixUp: []byte("HEL"), PrefixDown: []byte("SRV:"),
+			Up: []*atomic.Int64{&up}, Down: []*atomic.Int64{&down}})
+	}()
+	app.Write([]byte("LO"))
+	app.CloseWrite()
+	got, _ := io.ReadAll(server)
+	if string(got) != "HELLO" {
+		t.Fatalf("server got %q", got)
+	}
+	server.Write([]byte("ok"))
+	server.CloseWrite()
+	got, _ = io.ReadAll(app)
+	if string(got) != "SRV:ok" {
+		t.Fatalf("app got %q", got)
+	}
+	res := <-done
+	if res.Up != 5 || res.Down != 6 || up.Load() != 5 || down.Load() != 6 {
+		t.Fatalf("res %+v up %d down %d", res, up.Load(), down.Load())
+	}
+}

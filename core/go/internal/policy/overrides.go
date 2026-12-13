@@ -1,0 +1,204 @@
+package policy
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+)
+
+// Overrides — правки пользователя поверх умолчаний. Приложение хранит только их:
+// при обновлении умолчаний (DefaultsVersion) правки накладываются на новые
+// умолчания и сохраняются.
+type Overrides struct {
+	// DefaultsVersion — версия умолчаний, на которых пользователь делал правки (для журнала).
+	DefaultsVersion int                        `json:"defaultsVersion"`
+	Mode            *Mode                      `json:"mode,omitempty"`
+	DefaultRoute    *Route                     `json:"defaultRoute,omitempty"`
+	Services        map[string]ServiceOverride `json:"services,omitempty"`
+	Custom          []Service                  `json:"custom,omitempty"` // сервисы, добавленные пользователем
+	Bypass          *BypassOverride            `json:"bypass,omitempty"`
+}
+
+// ServiceOverride — правка сервиса из умолчаний.
+type ServiceOverride struct {
+	Enabled       *bool               `json:"enabled,omitempty"`
+	Route         *Route              `json:"route,omitempty"`
+	AddApps       []string            `json:"addApps,omitempty"`
+	RemoveApps    []string            `json:"removeApps,omitempty"`
+	AddDomains    map[string][]string `json:"addDomains,omitempty"` // группа → домены
+	RemoveDomains []string            `json:"removeDomains,omitempty"`
+	QUIC          map[string]QUIC     `json:"quic,omitempty"` // группа → правило
+}
+
+// BypassOverride — правка параметров обхода.
+type BypassOverride struct {
+	Strategies  []string `json:"strategies,omitempty"`
+	BudgetMs    *int     `json:"budgetMs,omitempty"`
+	MaxAttempts *int     `json:"maxAttempts,omitempty"`
+}
+
+// ParseOverrides читает правки; пустая строка — без правок.
+func ParseOverrides(b []byte) (Overrides, error) {
+	var o Overrides
+	if len(b) == 0 {
+		return o, nil
+	}
+	if err := json.Unmarshal(b, &o); err != nil {
+		return Overrides{}, fmt.Errorf("правки настроек: %w", err)
+	}
+	return o, nil
+}
+
+// Merge накладывает правки на умолчания. Правки, которые уже не к чему
+// применить (сервис или группа исчезли из умолчаний), пропускаются и
+// возвращаются как предупреждения для журнала.
+func Merge(def Config, o Overrides) (Config, []string) {
+	c := clone(def)
+	var warn []string
+	if o.Mode != nil {
+		c.Mode = *o.Mode
+	}
+	if o.DefaultRoute != nil {
+		c.DefaultRoute = *o.DefaultRoute
+	}
+	for id, so := range o.Services {
+		i := slices.IndexFunc(c.Services, func(s Service) bool { return s.ID == id })
+		if i < 0 {
+			warn = append(warn, fmt.Sprintf("правка сервиса %q пропущена: его нет в умолчаниях v%d", id, def.DefaultsVersion))
+			continue
+		}
+		s := &c.Services[i]
+		if so.Enabled != nil {
+			s.Enabled = *so.Enabled
+		}
+		if so.Route != nil {
+			s.Route = *so.Route
+		}
+		s.Apps = slices.DeleteFunc(s.Apps, func(a string) bool { return slices.Contains(so.RemoveApps, a) })
+		for _, a := range so.AddApps {
+			if !slices.Contains(s.Apps, a) {
+				s.Apps = append(s.Apps, a)
+			}
+		}
+		for gi := range s.Groups {
+			g := &s.Groups[gi]
+			g.Domains = slices.DeleteFunc(g.Domains, func(d string) bool { return slices.Contains(so.RemoveDomains, d) })
+		}
+		for gid, domains := range so.AddDomains {
+			gi := slices.IndexFunc(s.Groups, func(g Group) bool { return g.ID == gid })
+			if gi < 0 {
+				warn = append(warn, fmt.Sprintf("домены для группы %s/%s пропущены: группы нет в умолчаниях", id, gid))
+				continue
+			}
+			for _, d := range domains {
+				if !slices.Contains(s.Groups[gi].Domains, d) {
+					s.Groups[gi].Domains = append(s.Groups[gi].Domains, d)
+				}
+			}
+		}
+		for gid, q := range so.QUIC {
+			gi := slices.IndexFunc(s.Groups, func(g Group) bool { return g.ID == gid })
+			if gi < 0 {
+				warn = append(warn, fmt.Sprintf("правило QUIC для %s/%s пропущено: группы нет в умолчаниях", id, gid))
+				continue
+			}
+			s.Groups[gi].QUIC = q
+		}
+	}
+	for _, s := range o.Custom {
+		if slices.ContainsFunc(c.Services, func(x Service) bool { return x.ID == s.ID }) {
+			warn = append(warn, fmt.Sprintf("свой сервис %q пропущен: такой id уже есть в умолчаниях", s.ID))
+			continue
+		}
+		if !s.Enabled {
+			warn = append(warn, fmt.Sprintf("свой сервис %q выключен (enabled: false) и не действует", s.ID))
+		}
+		c.Services = append(c.Services, s)
+	}
+	if b := o.Bypass; b != nil {
+		if len(b.Strategies) > 0 {
+			c.Bypass.Strategies = slices.Clone(b.Strategies)
+		}
+		if b.BudgetMs != nil {
+			c.Bypass.BudgetMs = *b.BudgetMs
+		}
+		if b.MaxAttempts != nil {
+			c.Bypass.MaxAttempts = *b.MaxAttempts
+		}
+	}
+	return c, warn
+}
+
+// clone — глубокая копия, чтобы правки не меняли умолчания.
+func clone(c Config) Config {
+	out := c
+	out.Services = make([]Service, len(c.Services))
+	for i, s := range c.Services {
+		s.Apps = slices.Clone(s.Apps)
+		s.CIDRs = slices.Clone(s.CIDRs)
+		s.ExcludeHosts = slices.Clone(s.ExcludeHosts)
+		groups := make([]Group, len(s.Groups))
+		for j, g := range s.Groups {
+			g.Domains = slices.Clone(g.Domains)
+			groups[j] = g
+		}
+		s.Groups = groups
+		out.Services[i] = s
+	}
+	out.Bypass.Strategies = slices.Clone(c.Bypass.Strategies)
+	out.Bypass.SniffPorts = slices.Clone(c.Bypass.SniffPorts)
+	return out
+}
+
+// Load собирает рабочий конфиг из правок: умолчания + правки + проверка.
+// Если правки ломают конфиг, возвращает умолчания и ошибку — VPN должен
+// запуститься в любом случае (план, §2.5).
+//
+// strict: режим, которому нужен WireGuard, при его отсутствии — ошибка (так
+// применяет правки zvConfigure). Без strict (загрузка сохранённых настроек при
+// запуске) такой режим понижается до DIRECT, а остальные правки сохраняются.
+func Load(overridesJSON []byte, wgAvailable, strict bool) (Config, []string, error) {
+	def := Default()
+	o, err := ParseOverrides(overridesJSON)
+	if err != nil {
+		return def, nil, err
+	}
+	c, warn := Merge(def, o)
+	err = c.Validate(wgAvailable)
+	if saved := c.Mode; err != nil && !strict && (saved == ModeAuto || saved == ModeWireGuard) && !wgAvailable {
+		// Сохранён режим, которому нужен WireGuard, а его нет: остальные правки
+		// (блокировки, свои сервисы) не теряем, режим — DIRECT.
+		c.Mode = ModeDirect
+		if err2 := c.Validate(wgAvailable); err2 == nil {
+			return c, append(warn, "режим "+string(saved)+" требует WireGuard, его нет → режим DIRECT"), nil
+		}
+	}
+	if err != nil {
+		return def, warn, fmt.Errorf("правки настроек отклонены: %w", err)
+	}
+	return c, warn, nil
+}
+
+// Changes — что поменялось между настройками: All — режим, маршрут по умолчанию
+// или состав сервисов (сбросить все соединения); Services — id сервисов, у
+// которых изменились маршрут, приложения, домены, правила QUIC или сети
+// (сбросить только их соединения).
+func Changes(a, b Config) (all bool, services []string) {
+	if a.Mode != b.Mode || a.DefaultRoute != b.DefaultRoute || len(a.Services) != len(b.Services) {
+		return true, nil
+	}
+	for i := range a.Services {
+		x, y := a.Services[i], b.Services[i]
+		if x.ID != y.ID {
+			return true, nil
+		}
+		if x.Enabled != y.Enabled || x.Route != y.Route || !slices.Equal(x.Apps, y.Apps) ||
+			!slices.Equal(x.CIDRs, y.CIDRs) || !slices.Equal(x.ExcludeHosts, y.ExcludeHosts) ||
+			!slices.EqualFunc(x.Groups, y.Groups, func(g, h Group) bool {
+				return g.ID == h.ID && g.QUIC == h.QUIC && slices.Equal(g.Domains, h.Domains)
+			}) {
+			services = append(services, x.ID)
+		}
+	}
+	return false, services
+}

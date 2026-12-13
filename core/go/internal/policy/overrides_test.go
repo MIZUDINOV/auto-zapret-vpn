@@ -1,0 +1,158 @@
+package policy
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+func ptr[T any](v T) *T { return &v }
+
+func TestMergeApplies(t *testing.T) {
+	o := Overrides{
+		Mode: ptr(ModeDirect),
+		Services: map[string]ServiceOverride{
+			"youtube": {
+				AddDomains:    map[string][]string{"api": {"youtube.example"}},
+				RemoveDomains: []string{"yt.be"},
+				QUIC:          map[string]QUIC{"api": QUICAllow},
+				AddApps:       []string{"com.vanced.android.youtube"},
+			},
+			"instagram": {Enabled: ptr(false)},
+		},
+		Custom: []Service{{ID: "discord", Name: "Discord", Enabled: true, Route: RouteBypass,
+			Groups: []Group{{ID: "main", QUIC: QUICReject, Domains: []string{"discord.com"}}}}},
+		Bypass: &BypassOverride{BudgetMs: ptr(3000), Strategies: []string{"tlsrec(s+1)"}},
+	}
+	c, warn := Merge(Default(), o)
+	if len(warn) != 0 {
+		t.Fatalf("warnings: %v", warn)
+	}
+	if err := c.Validate(false); err != nil {
+		t.Fatal(err)
+	}
+	e := engine(t, c)
+	if l := e.Classify(Input{SNI: "youtube.example"}); l.Service != "youtube" || l.Group != "api" {
+		t.Fatalf("added domain: %+v", l)
+	}
+	if l := e.Classify(Input{SNI: "yt.be"}); l.Known() {
+		t.Fatalf("removed domain still matches: %+v", l)
+	}
+	if l := e.Classify(Input{App: "com.vanced.android.youtube"}); l.Service != "youtube" {
+		t.Fatal("added app")
+	}
+	if l := e.Classify(Input{SNI: "www.instagram.com"}); l.Known() {
+		t.Fatal("disabled service")
+	}
+	if l := e.Classify(Input{SNI: "discord.com"}); l.Service != "discord" {
+		t.Fatal("custom service")
+	}
+	if c.Bypass.BudgetMs != 3000 || len(c.Bypass.Strategies) != 1 || c.Bypass.MaxAttempts != 3 {
+		t.Fatalf("bypass: %+v", c.Bypass)
+	}
+	// Умолчания не испорчены правками.
+	if d := Default(); slices.Contains(d.Services[0].Groups[1].Domains, "youtube.example") || !d.Services[1].Enabled {
+		t.Fatal("defaults mutated")
+	}
+}
+
+// Новые умолчания (новый домен в группе) доходят до пользователя с правками.
+func TestMergeKeepsNewDefaults(t *testing.T) {
+	newDef := Default()
+	newDef.DefaultsVersion++
+	newDef.Services[0].Groups[0].Domains = append(newDef.Services[0].Groups[0].Domains, "video.new-cdn.example")
+	o := Overrides{DefaultsVersion: DefaultsVersion, Services: map[string]ServiceOverride{
+		"youtube": {AddDomains: map[string][]string{"api": {"youtube.example"}}},
+	}}
+	c, _ := Merge(newDef, o)
+	e := engine(t, c)
+	if e.Classify(Input{SNI: "video.new-cdn.example"}).Group != "video" {
+		t.Fatal("new default domain lost")
+	}
+	if e.Classify(Input{SNI: "youtube.example"}).Group != "api" {
+		t.Fatal("user domain lost")
+	}
+}
+
+func TestMergeWarnings(t *testing.T) {
+	o := Overrides{
+		Services: map[string]ServiceOverride{
+			"gone":    {Enabled: ptr(false)},
+			"youtube": {AddDomains: map[string][]string{"nogroup": {"a.example"}}, QUIC: map[string]QUIC{"nogroup": QUICDrop}},
+		},
+		Custom: []Service{{ID: "youtube"}},
+	}
+	_, warn := Merge(Default(), o)
+	if len(warn) != 4 {
+		t.Fatalf("warnings: %v", warn)
+	}
+}
+
+func TestLoad(t *testing.T) {
+	c, warn, err := Load(nil, false, false)
+	if err != nil || len(warn) != 0 || c.DefaultsVersion != DefaultsVersion {
+		t.Fatalf("empty: %v %v", warn, err)
+	}
+	c, _, err = Load([]byte(`{"services":{"youtube":{"route":"bypass","quic":{"video":"drop"}}}}`), false, false)
+	if err != nil || c.Services[0].Groups[0].QUIC != QUICDrop {
+		t.Fatalf("valid: %v", err)
+	}
+	// Повреждённый JSON и неверные правки: умолчания и ошибка, а не отказ запуска.
+	for _, bad := range []string{`{"services":`, `{"services":{"youtube":{"route":"warp"}}}`} {
+		c, _, err := Load([]byte(bad), false, false)
+		if err == nil || c.Mode != ModeDirect || len(c.Services) != len(Default().Services) {
+			t.Errorf("%s: err=%v mode=%s", bad, err, c.Mode)
+		}
+	}
+	// ForceStrategy не попадает в JSON.
+	d := Default()
+	d.ForceStrategy = "tlsrec(s+1)"
+	if strings.Contains(string(d.JSON()), "tlsrec(s+1)\"") && strings.Contains(string(d.JSON()), "ForceStrategy") {
+		t.Fatal("force strategy serialized")
+	}
+	if p, err := Parse(Default().JSON(), false); err != nil || p.Bypass.BudgetMs != Default().Bypass.BudgetMs {
+		t.Fatalf("roundtrip: %v", err)
+	}
+}
+
+// Режим AUTO сохранён, а WireGuard нет: режим DIRECT, остальные правки на месте.
+func TestLoadKeepsOverridesWhenWGMissing(t *testing.T) {
+	c, warn, err := Load([]byte(`{"mode":"auto","services":{"telegram":{"route":"block"}}}`), false, false)
+	if err != nil || c.Mode != ModeDirect || c.Services[2].Route != RouteBlock || len(warn) != 1 {
+		t.Fatalf("mode=%s route=%s warn=%v err=%v", c.Mode, c.Services[2].Route, warn, err)
+	}
+}
+
+func TestDisabledCustomServiceWarns(t *testing.T) {
+	_, warn := Merge(Default(), Overrides{Custom: []Service{{ID: "z", Name: "Z", Route: RouteDirect,
+		Groups: []Group{{ID: "g", QUIC: QUICAllow, Domains: []string{"z.com"}}}}}})
+	if len(warn) != 1 || !strings.Contains(warn[0], "выключен") {
+		t.Fatalf("warn %v", warn)
+	}
+}
+
+func TestLoadStrictRejectsWGModes(t *testing.T) {
+	if _, _, err := Load([]byte(`{"mode":"auto"}`), false, true); err == nil {
+		t.Fatal("strict load accepted AUTO without WireGuard")
+	}
+}
+
+func TestChanges(t *testing.T) {
+	a := Default()
+	if all, s := Changes(a, Default()); all || len(s) != 0 {
+		t.Fatal("no changes expected")
+	}
+	b, _ := Merge(Default(), Overrides{Services: map[string]ServiceOverride{"youtube": {QUIC: map[string]QUIC{"video": QUICAllow}}}})
+	if all, s := Changes(a, b); all || len(s) != 1 || s[0] != "youtube" {
+		t.Fatalf("quic change: all=%v %v", all, s)
+	}
+	b, _ = Merge(Default(), Overrides{Services: map[string]ServiceOverride{"telegram": {AddApps: []string{"x.y.z"}}}})
+	if _, s := Changes(a, b); len(s) != 1 || s[0] != "telegram" {
+		t.Fatalf("apps change: %v", s)
+	}
+	m := ModeDirect
+	b, _ = Merge(Default(), Overrides{Mode: &m, DefaultRoute: ptr(RouteBlock)})
+	if all, _ := Changes(a, b); !all {
+		t.Fatal("default route change must reset all")
+	}
+}

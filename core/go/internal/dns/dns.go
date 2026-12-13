@@ -7,11 +7,15 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +29,7 @@ import (
 )
 
 const (
-	tryTimeout   = 2 * time.Second // ожидание ответа одного сервера
+	hedgeStep    = time.Second     // через сколько подстраховывать молчащий сервер
 	totalTimeout = 5 * time.Second // на весь запрос
 	maxMsg       = 64 << 10
 )
@@ -38,6 +42,14 @@ type Forwarder struct {
 	ups   atomic.Pointer[[]netip.AddrPort]
 	pref  atomic.Int32 // индекс сервера, ответившего последним
 	names *Names
+	// Protected — имя относится к сервису из настроек (YouTube и т. п.). Если
+	// DNS сети на такое имя отказал (NXDOMAIN, REFUSED, SERVFAIL, пустой ответ
+	// на A, 0.0.0.0 или частный адрес) — спрашиваем запасной DNS: так блокируют
+	// youtube.com у Tele2 (2026-12-13). Для остальных имён ответ сети не трогаем.
+	Protected func(name string) bool
+
+	dohOnce   sync.Once
+	dohClient *http.Client
 }
 
 func NewForwarder(d *dialer.Dialer, st *stats.Counters) *Forwarder {
@@ -72,7 +84,11 @@ func (f *Forwarder) SetUpstreams(list []netip.AddrPort) {
 
 func (f *Forwarder) Upstreams() []netip.AddrPort { return *f.ups.Load() }
 
-// order — серверы, начиная с последнего ответившего.
+// Fallback — запасные DNS, если серверы сети не ответили (роутеры теряют
+// запросы под нагрузкой). Идут напрямую защищённым сокетом, как и всё ядро.
+var Fallback = []netip.AddrPort{netip.MustParseAddrPort("1.1.1.1:53"), netip.MustParseAddrPort("8.8.8.8:53")}
+
+// order — серверы сети, начиная с последнего ответившего.
 func (f *Forwarder) order() []netip.AddrPort {
 	ups := f.Upstreams()
 	if len(ups) == 0 {
@@ -82,35 +98,210 @@ func (f *Forwarder) order() []netip.AddrPort {
 	return append(append([]netip.AddrPort(nil), ups[p:]...), ups[:p]...)
 }
 
-// Exchange отправляет запрос по UDP серверам сети по очереди и возвращает ответ.
+// Exchange отправляет запрос по UDP и возвращает первый пришедший ответ.
+//
+// Запросы с подстраховкой: первый сервер сети ждёт ответа до конца общего срока
+// (медленный, но живой DNS не теряется), через hedgeStep параллельно уходит
+// повтор и запросы к остальным серверам сети, через 2·hedgeStep — к запасным.
 func (f *Forwarder) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 	if len(q) < 12 {
 		return nil, errors.New("short query")
 	}
 	f.st.DNSQueries.Add(1)
-	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
-	defer cancel()
-
+	f.countType(q)
 	ups := f.order()
 	if len(ups) == 0 {
 		f.st.DNSFailures.Add(1)
 		return nil, ErrNoUpstream
 	}
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
+	defer cancel()
+
+	type try struct {
+		after time.Duration
+		up    netip.AddrPort
+	}
+	tries := []try{{0, ups[0]}, {hedgeStep, ups[0]}}
+	for _, u := range ups[1:] {
+		tries = append(tries, try{hedgeStep, u})
+	}
+	for _, fb := range Fallback {
+		if !slices.Contains(ups, fb) {
+			tries = append(tries, try{2 * hedgeStep, fb})
+		}
+	}
+	type result struct {
+		resp []byte
+		up   netip.AddrPort
+		err  error
+	}
+	results := make(chan result, len(tries))
+	for _, tr := range tries {
+		go func() {
+			if tr.after > 0 {
+				timer := time.NewTimer(tr.after)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					results <- result{err: ctx.Err()}
+					return
+				}
+			}
+			resp, err := f.exchangeOne(ctx, tr.up, q)
+			results <- result{resp, tr.up, err}
+		}()
+	}
 	var lastErr error
-	for _, up := range ups {
-		resp, err := f.exchangeOne(ctx, up, q)
-		if err == nil {
-			f.prefer(up)
-			f.names.Learn(resp)
-			return resp, nil
+	for range tries {
+		r := <-results
+		if r.err != nil {
+			if !errors.Is(r.err, context.Canceled) && !errors.Is(r.err, context.DeadlineExceeded) || lastErr == nil {
+				lastErr = fmt.Errorf("%s: %w", r.up.Addr(), r.err)
+			}
+			continue
 		}
-		lastErr = fmt.Errorf("%s: %w", up.Addr(), err)
-		if ctx.Err() != nil {
-			break
+		cancel() // остальные попытки больше не нужны
+		if slices.Contains(ups, r.up) {
+			f.prefer(r.up)
+			if name, bad := refusal(r.resp); bad && f.Protected != nil && f.Protected(name) {
+				if fb := f.viaFallback(parent, q); fb != nil {
+					f.st.DNSFallback.Add(1)
+					logx.Every("dns-refused "+name, 10*time.Minute, logx.Info,
+						"DNS: сеть отказала в имени %s (сервис из настроек) → ответ запасного DNS", name)
+					f.learn(fb)
+					return fb, nil
+				}
+			}
+		} else {
+			f.st.DNSFallback.Add(1)
+			logx.Every("dns-fallback", time.Minute, logx.Info,
+				"DNS: серверы сети %v не ответили за %s, ответил запасной %s", ups, 2*hedgeStep, r.up.Addr())
 		}
+		f.learn(r.resp)
+		return r.resp, nil
 	}
 	f.st.DNSFailures.Add(1)
 	return nil, lastErr
+}
+
+// DoH — запасной DNS поверх HTTPS (RFC 8484): мобильные операторы перехватывают
+// весь DNS на порту 53, и запасной 1.1.1.1:53 отвечает тем же отказом (Tele2,
+// 2026-12-13).
+var DoH = []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"}
+
+// viaFallback — тот же запрос к запасным DNS (обычный DNS, затем DoH); ответ —
+// только если в нём есть адреса.
+func (f *Forwarder) viaFallback(ctx context.Context, q []byte) []byte {
+	ctx, cancel := context.WithTimeout(ctx, 2*hedgeStep)
+	defer cancel()
+	for _, fb := range Fallback {
+		resp, err := f.exchangeOne(ctx, fb, q)
+		if err != nil {
+			continue
+		}
+		if _, bad := refusal(resp); !bad {
+			return resp
+		}
+	}
+	for _, u := range DoH {
+		resp, err := f.doh(ctx, u, q)
+		if err != nil {
+			logx.Every("doh-err "+u, 10*time.Minute, logx.Warn, "DNS: DoH %s: %v", u, err)
+			continue
+		}
+		if _, bad := refusal(resp); !bad {
+			// id ответа — как у запроса (по RFC 8484 клиент шлёт id 0, ответ повторяет его).
+			if len(resp) >= 2 {
+				resp[0], resp[1] = q[0], q[1]
+			}
+			return resp
+		}
+	}
+	return nil
+}
+
+// doh — запрос DNS поверх HTTPS через защищённый сокет (мимо нашего VPN).
+func (f *Forwarder) doh(ctx context.Context, url string, q []byte) ([]byte, error) {
+	f.dohOnce.Do(func() {
+		f.dohClient = &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				ap, err := netip.ParseAddrPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				return f.dial.DialTCP(ctx, ap)
+			},
+			ForceAttemptHTTP2:   true,
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     90 * time.Second,
+		}}
+	})
+	body := slices.Clone(q)
+	body[0], body[1] = 0, 0
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+	resp, err := f.dohClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+}
+
+// refusal: ответ — отказ в имени (для запроса A/AAAA). Пустой ответ на AAAA
+// отказом не считается: у многих имён просто нет IPv6.
+func refusal(resp []byte) (string, bool) {
+	var p dnsmessage.Parser
+	h, err := p.Start(resp)
+	if err != nil {
+		return "", false
+	}
+	qs, err := p.AllQuestions()
+	if err != nil || len(qs) != 1 {
+		return "", false
+	}
+	q := qs[0]
+	name := normalize(q.Name.String())
+	if q.Type != dnsmessage.TypeA && q.Type != dnsmessage.TypeAAAA {
+		return name, false
+	}
+	switch h.RCode {
+	case dnsmessage.RCodeNameError, dnsmessage.RCodeRefused, dnsmessage.RCodeServerFailure:
+		return name, true
+	case dnsmessage.RCodeSuccess:
+	default:
+		return name, false
+	}
+	ans, err := p.AllAnswers()
+	if err != nil {
+		return name, false
+	}
+	addrs := 0
+	for _, a := range ans {
+		var ip netip.Addr
+		switch b := a.Body.(type) {
+		case *dnsmessage.AResource:
+			ip = netip.AddrFrom4(b.A)
+		case *dnsmessage.AAAAResource:
+			ip = netip.AddrFrom16(b.AAAA)
+		default:
+			continue
+		}
+		addrs++
+		if ip.IsUnspecified() || suspicious(ip) {
+			return name, true
+		}
+	}
+	return name, addrs == 0 && q.Type == dnsmessage.TypeA
 }
 
 func (f *Forwarder) prefer(up netip.AddrPort) {
@@ -123,15 +314,17 @@ func (f *Forwarder) prefer(up netip.AddrPort) {
 }
 
 func (f *Forwarder) exchangeOne(ctx context.Context, up netip.AddrPort, q []byte) ([]byte, error) {
-	tctx, cancel := context.WithTimeout(ctx, tryTimeout)
-	defer cancel()
-	c, err := f.dial.DialUDP(tctx, up)
+	c, err := f.dial.DialUDP(ctx, up)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	deadline, _ := tctx.Deadline()
-	c.SetDeadline(deadline)
+	if deadline, ok := ctx.Deadline(); ok {
+		c.SetDeadline(deadline)
+	}
+	// Отмена (ответил другой сервер) прерывает ожидание сразу.
+	stop := context.AfterFunc(ctx, func() { c.SetDeadline(time.Now()) })
+	defer stop()
 	if _, err := c.Write(q); err != nil {
 		return nil, err
 	}
@@ -181,6 +374,92 @@ func (f *Forwarder) ServeUDP(ctx context.Context, client net.Conn, idle time.Dur
 			client.Write(resp)
 			wmu.Unlock()
 		}()
+	}
+}
+
+// learn запоминает имена из ответа и считает подозрительные ответы.
+func (f *Forwarder) learn(resp []byte) {
+	l := f.names.Learn(resp)
+	if l.BlockedByResolver {
+		f.st.DNSBlockedByResolver.Add(1)
+	}
+	if len(l.Suspicious) > 0 {
+		f.st.DNSSuspicious.Add(1)
+		// Один ключ на все имена: блокировщики и подмена дают поток разных имён.
+		logx.Every("dns-spoof", time.Minute, logx.Warn,
+			"DNS: подозрение на подмену ответа: %s → %v (служебный или частный адрес)", l.Question, l.Suspicious)
+	}
+}
+
+// WrapTCP оборачивает соединение с DNS-сервером для DNS через TCP: ответы
+// (сообщения с 2-байтовой длиной) по пути разбираются и учат кэш имён.
+// Данные проходят без изменений.
+func (f *Forwarder) WrapTCP(c net.Conn) net.Conn { return &tcpLearner{Conn: c, f: f} }
+
+type tcpLearner struct {
+	net.Conn
+	f   *Forwarder
+	buf []byte
+	bad bool // поток не похож на DNS через TCP — больше не разбираем
+}
+
+func (t *tcpLearner) Read(p []byte) (int, error) {
+	n, err := t.Conn.Read(p)
+	if n > 0 && !t.bad {
+		t.buf = append(t.buf, p[:n]...)
+		for len(t.buf) >= 2 {
+			l := int(t.buf[0])<<8 | int(t.buf[1])
+			if l < 12 {
+				t.bad, t.buf = true, nil
+				break
+			}
+			if len(t.buf) < 2+l {
+				break
+			}
+			t.f.learn(t.buf[2 : 2+l])
+			t.buf = t.buf[2+l:]
+		}
+		if len(t.buf) == 0 {
+			t.buf = nil
+		}
+	}
+	return n, err
+}
+
+func (t *tcpLearner) CloseWrite() error {
+	if cw, ok := t.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return t.Conn.Close()
+}
+
+// Abort — сброс (RST), как у обычного TCP-соединения в relay.
+func (t *tcpLearner) Abort() {
+	if tc, ok := t.Conn.(*net.TCPConn); ok {
+		tc.SetLinger(0)
+	}
+	t.Conn.Close()
+}
+
+// countType считает запросы по типам: A, AAAA, HTTPS и прочие (без разбора имени).
+func (f *Forwarder) countType(q []byte) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(q); err != nil {
+		return
+	}
+	x, err := p.Question()
+	if err != nil {
+		return
+	}
+	switch x.Type {
+	case dnsmessage.TypeA:
+		f.st.DNSTypeA.Add(1)
+	case dnsmessage.TypeAAAA:
+		f.st.DNSTypeAAAA.Add(1)
+	case dnsmessage.TypeHTTPS:
+		f.st.DNSTypeHTTPS.Add(1)
+	default:
+		f.st.DNSTypeOther.Add(1)
 	}
 }
 
@@ -234,77 +513,4 @@ func questionName(q []byte) string {
 		return "?"
 	}
 	return strings.TrimSuffix(x.Name.String(), ".") + " " + strings.TrimPrefix(x.Type.String(), "Type")
-}
-
-// Names — какой IP какому имени принадлежит, по ответам DNS.
-// Храним имя, которое спросило приложение (www.youtube.com), а не конец
-// цепочки CNAME (youtube-ui.l.google.com): оно понятнее в журнале.
-type Names struct {
-	mu    sync.Mutex
-	m     map[netip.Addr]string
-	order []netip.Addr
-	next  int
-}
-
-func NewNames(capacity int) *Names {
-	return &Names{m: make(map[netip.Addr]string, capacity), order: make([]netip.Addr, capacity)}
-}
-
-func (n *Names) Learn(resp []byte) {
-	var p dnsmessage.Parser
-	if _, err := p.Start(resp); err != nil {
-		return
-	}
-	q, err := p.Question()
-	if err != nil {
-		return
-	}
-	name := strings.TrimSuffix(q.Name.String(), ".")
-	if err := p.SkipAllQuestions(); err != nil {
-		return
-	}
-	for {
-		h, err := p.AnswerHeader()
-		if err != nil {
-			return
-		}
-		switch h.Type {
-		case dnsmessage.TypeA:
-			r, err := p.AResource()
-			if err != nil {
-				return
-			}
-			n.put(netip.AddrFrom4(r.A), name)
-		case dnsmessage.TypeAAAA:
-			r, err := p.AAAAResource()
-			if err != nil {
-				return
-			}
-			n.put(netip.AddrFrom16(r.AAAA), name)
-		default:
-			if err := p.SkipAnswer(); err != nil {
-				return
-			}
-		}
-	}
-}
-
-func (n *Names) put(ip netip.Addr, name string) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, ok := n.m[ip]; !ok {
-		if old := n.order[n.next]; old.IsValid() {
-			delete(n.m, old)
-		}
-		n.order[n.next] = ip
-		n.next = (n.next + 1) % len(n.order)
-	}
-	n.m[ip] = name
-}
-
-// Lookup возвращает имя сайта для IP или пустую строку.
-func (n *Names) Lookup(ip netip.Addr) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.m[ip.Unmap()]
 }

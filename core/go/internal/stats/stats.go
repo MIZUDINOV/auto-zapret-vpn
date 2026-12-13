@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"sync/atomic"
 	"syscall"
+	"unicode"
 )
 
 // ErrProtect — VpnService.protect() отказал: такой сокет ушёл бы обратно в наш VPN.
@@ -37,62 +39,85 @@ type Counters struct {
 	// (обычно проиграло гонку адресов IPv4/IPv6) — это не ошибка.
 	AppAbandoned atomic.Int64
 
-	DNSQueries  atomic.Int64
-	DNSFailures atomic.Int64
+	DNSQueries    atomic.Int64
+	DNSFailures   atomic.Int64
+	DNSTypeA      atomic.Int64
+	DNSTypeAAAA   atomic.Int64
+	DNSTypeHTTPS  atomic.Int64
+	DNSTypeOther  atomic.Int64
+	DNSSuspicious atomic.Int64 // ответы со служебными/частными адресами (подмена?)
+	// DNSBlockedByResolver — ответы 0.0.0.0/:: (так блокируют DNS-фильтры рекламы).
+	DNSBlockedByResolver atomic.Int64
+	DNSFallback          atomic.Int64 // ответил запасной DNS: серверы сети молчали
+
+	// Метки и решения (этап 2).
+	Blocked      atomic.Int64 // соединений отклонено по настройкам
+	QUICRejected atomic.Int64 // UDP/443 отклонено ICMP (приложение уйдёт на TCP)
+	QUICDropped  atomic.Int64
+	QUICSilent   atomic.Int64 // разрешённый QUIC без ответа (похоже на блокировку)
+	// Откат QUIC → TCP после отказа: сколько раз и за сколько мс (сумма и максимум).
+	QUICFallbacks     atomic.Int64
+	QUICFallbackMsSum atomic.Int64
+	QUICFallbackMsMax atomic.Int64
+	SniffIncomplete   atomic.Int64 // первый пакет не дочитан за срок
+	ServerFirst       atomic.Int64 // сервер заговорил первым
+	ECHSeen           atomic.Int64 // ClientHello с ECH (настоящим или GREASE)
+	OwnerUnknown      atomic.Int64 // система не назвала приложение-владельца
+	OwnerSkipped      atomic.Int64 // запрос владельца пропущен: слишком много одновременных
+
+	// Обход DPI.
+	BypassConns      atomic.Int64 // соединений с обходом
+	BypassOK         atomic.Int64 // дошли до ServerHello
+	BypassFailed     atomic.Int64 // все попытки неудачны → RST приложению
+	BypassAttempts   atomic.Int64 // попыток всего
+	BypassReplays    atomic.Int64 // повторов первого пакета в новом соединении
+	BypassNA         atomic.Int64 // стратегия не подошла к ClientHello
+	BypassConfirmed  atomic.Int64 // стратегия подтверждена данными
+	BypassSuspectBan atomic.Int64 // подозрение на временный бан адреса
+	BypassDead       atomic.Int64 // рукопожатие прошло, после запроса данных нет
+	QUICFaked        atomic.Int64 // потоков QUIC с UDP-подделкой перед первым пакетом
+	QUICFallback     atomic.Int64 // QUIC с подделкой не работал → узлу отказ, откат на TCP
 
 	NetworkResets  atomic.Int64 // сколько раз сеть менялась с обрывом соединений
 	ResetConns     atomic.Int64 // сколько соединений оборвано из-за смены сети
 	HalfCloseIdles atomic.Int64 // закрыто за простой после полузакрытия
 }
 
-type Snapshot struct {
-	BytesUp         int64 `json:"bytesUp"`
-	BytesDown       int64 `json:"bytesDown"`
-	DirectUp        int64 `json:"directUp"`
-	DirectDown      int64 `json:"directDown"`
-	ServerUp        int64 `json:"serverUp"`
-	ServerDown      int64 `json:"serverDown"`
-	TCPActive       int64 `json:"tcpActive"`
-	TCPTotal        int64 `json:"tcpTotal"`
-	UDPActive       int64 `json:"udpActive"`
-	UDPTotal        int64 `json:"udpTotal"`
-	DialTimeout     int64 `json:"dialTimeout"`
-	DialRefused     int64 `json:"dialRefused"`
-	DialUnreachable int64 `json:"dialUnreachable"`
-	DialProtect     int64 `json:"dialProtect"`
-	DialOther       int64 `json:"dialOther"`
-	AppAbandoned    int64 `json:"appAbandoned"`
-	DNSQueries      int64 `json:"dnsQueries"`
-	DNSFailures     int64 `json:"dnsFailures"`
-	NetworkResets   int64 `json:"networkResets"`
-	ResetConns      int64 `json:"resetConns"`
-	HalfCloseIdles  int64 `json:"halfCloseIdles"`
+// Snapshot — все счётчики (каждое поле atomic.Int64 структуры Counters) по
+// именам в camelCase: QUICRejected → quicRejected, DNSTypeA → dnsTypeA.
+// Строится из самой структуры, поэтому новый счётчик не может «потеряться».
+func (c *Counters) Snapshot() map[string]int64 {
+	v := reflect.ValueOf(c).Elem()
+	t := v.Type()
+	out := make(map[string]int64, t.NumField())
+	for i := range t.NumField() {
+		if a, ok := v.Field(i).Addr().Interface().(*atomic.Int64); ok {
+			out[camel(t.Field(i).Name)] = a.Load()
+		}
+	}
+	return out
 }
 
-func (c *Counters) Snapshot() Snapshot {
-	return Snapshot{
-		BytesUp:         c.BytesUp.Load(),
-		BytesDown:       c.BytesDown.Load(),
-		DirectUp:        c.DirectUp.Load(),
-		DirectDown:      c.DirectDown.Load(),
-		ServerUp:        c.ServerUp.Load(),
-		ServerDown:      c.ServerDown.Load(),
-		TCPActive:       c.TCPActive.Load(),
-		TCPTotal:        c.TCPTotal.Load(),
-		UDPActive:       c.UDPActive.Load(),
-		UDPTotal:        c.UDPTotal.Load(),
-		DialTimeout:     c.DialTimeout.Load(),
-		DialRefused:     c.DialRefused.Load(),
-		DialUnreachable: c.DialUnreachable.Load(),
-		DialProtect:     c.DialProtect.Load(),
-		DialOther:       c.DialOther.Load(),
-		AppAbandoned:    c.AppAbandoned.Load(),
-		DNSQueries:      c.DNSQueries.Load(),
-		DNSFailures:     c.DNSFailures.Load(),
-		NetworkResets:   c.NetworkResets.Load(),
-		ResetConns:      c.ResetConns.Load(),
-		HalfCloseIdles:  c.HalfCloseIdles.Load(),
+// camel переводит имя поля Go в ключ JSON: заглавная аббревиатура в начале
+// становится строчной, кроме последней буквы перед строчной (QUICRejected → quicRejected).
+func camel(name string) string {
+	r := []rune(name)
+	n := 0
+	for n < len(r) && unicode.IsUpper(r[n]) {
+		n++
 	}
+	switch {
+	case n == 0:
+		return name
+	case n == 1 || n == len(r):
+		n = min(n, len(r))
+	case n < len(r) && unicode.IsLower(r[n]):
+		n-- // последняя заглавная — начало следующего слова
+	}
+	for i := 0; i < n; i++ {
+		r[i] = unicode.ToLower(r[i])
+	}
+	return string(r)
 }
 
 // DialError учитывает неудачное подключение и возвращает короткую причину для журнала.
