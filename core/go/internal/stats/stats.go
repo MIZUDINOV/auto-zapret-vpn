@@ -90,9 +90,41 @@ type Counters struct {
 	EpShadowKills     atomic.Int64 // «убил бы»: вердикт в режиме observe, без обрыва
 	EpShadowRight     atomic.Int64 // «убил бы» оказался верным: данных так и не было
 	EpShadowWrong     atomic.Int64 // «убил бы» оказался ошибочным: данные потом пришли
+	EpHdrShadowRight  atomic.Int64 // тень быстрого D2-заголовки верна: данных так и не было
+	EpHdrShadowWrong  atomic.Int64 // тень быстрого D2-заголовки ошибочна: данные потом пришли
 	EpSmallSilent     atomic.Int64 // малый всплеск 300–1023 Б, после него ≥2 с тишины вниз
 	WatchBackpressure atomic.Int64 // вердикт отложен: приложение не читает (подпор)
 	WatchWakeups      atomic.Int64 // пробуждений сторожа (батарея)
+
+	// Onesie по сроку (F2): первый запрос 6–16 КиБ свежего строгого видеосоединения.
+	OnesieSeen          atomic.Int64 // кандидатов (соединений)
+	OnesieKnown         atomic.Int64 // из них к известному стартовому узлу сети
+	OnesieWouldCut      atomic.Int64 // в срок ответ шёл с данными и резать можно (включая обрезанные)
+	OnesieCut           atomic.Int64 // обрезано по сроку (режим on)
+	OnesieSelfEnd       atomic.Int64 // сервер закончил ответ до срока
+	OnesieSpared        atomic.Int64 // по сроку обрезал бы, но нельзя: не старт, повтор после обрыва, размер
+	OnesieRepeat        atomic.Int64 // кандидат к узлу, где другой был ближе 10 с (не старт)
+	OnesieRetryAfterCut atomic.Int64 // кандидат к узлу ближе 30 с после обрыва на нём (повтор приложения)
+	OnesieSaveMsSum     atomic.Int64 // сумма «конец сервером − срок» у «обрезал бы» (конец ≤ 10 с), мс
+	OnesieSaveN         atomic.Int64 // число слагаемых OnesieSaveMsSum (среднее = сумма / число)
+	OnesieLearned       atomic.Int64 // стартовых узлов запомнено
+	// OnesieSparedKill — соединений, где RST по запросу Onesie (№1) заменён тенью
+	// (watch.onesieSpare=on): «убил бы, но Onesie не рвём».
+	OnesieSparedKill atomic.Int64
+	// Исход таких соединений (прямой отсчёт ABBA): данные по Onesie всё же
+	// пошли (RST был бы ошибкой) / так и не пошли до конца соединения.
+	OnesieSpareServed atomic.Int64
+	OnesieSpareSilent atomic.Int64
+
+	// Проба пути при тишине узла видео (тень, watch.pathProbe): один исход на пробу
+	// (проба — на эпизод: не больше одной идущей на соединение).
+	PathProbeDead           atomic.Int64 // «мёртв»: наши байты не подтверждены, ACK за пробу не было
+	PathProbeAliveSilent    atomic.Int64 // «жив, сервер молчит»: ACK (на keepalive или данные) есть, данных нет
+	PathProbeNoKeepaliveAck atomic.Int64 // «путь встал, keepalive без ответа»: всё подтверждено, на keepalive ответа нет
+	PathProbeAliveData      atomic.Int64 // «жив, данные пошли»: за время пробы сервер прислал данные
+	PathProbeNoData         atomic.Int64 // «нет данных»: убит, закрыт, нет TCP_INFO, мало времени
+	PathProbeLimited        atomic.Int64 // проба пропущена: общий предел проб за 10 с
+	PathProbeBusy           atomic.Int64 // проба пропущена: на соединении ещё идёт проба прежнего эпизода
 
 	// Здоровье узлов (точный IP видеоузла в сети).
 	NodeStrikes        atomic.Int64 // жёстких событий (D2-пусто, D1, молчаливый обрыв)

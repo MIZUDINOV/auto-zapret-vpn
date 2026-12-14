@@ -21,6 +21,16 @@ type TCPInfo struct {
 	SndMSS       uint32
 	HasAcked     bool // ядро сообщает bytes_acked
 	HasNotSent   bool // ядро сообщает notsent_bytes
+	// Для пробы пути сторожа (tcpinfo.go).
+	State         uint8         // состояние TCP (1 — ESTABLISHED)
+	Retransmits   uint8         // повторов по RTO подряд (icsk_retransmits)
+	Probes        uint8         // keepalive/zero-window проб без ответа (icsk_probes_out)
+	Backoff       uint8         // удвоений RTO (icsk_backoff)
+	LastDataSent  time.Duration // назад: последние данные отправлены
+	LastDataRecv  time.Duration // назад: последние данные получены
+	LastAckRecv   time.Duration // назад: последний ACK получен (и на keepalive)
+	BytesReceived uint64
+	HasReceived   bool // ядро сообщает bytes_received
 }
 
 // Sock — исходящий сокет для отправки частей.

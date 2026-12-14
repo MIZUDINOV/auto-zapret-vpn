@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -175,13 +174,9 @@ func (s *tcpSock) WriteOOB(b []byte) (int, error) {
 	return n, serr
 }
 
-var (
-	offBytesAcked = unsafe.Offsetof(unix.TCPInfo{}.Bytes_acked) + unsafe.Sizeof(uint64(0))
-	offNotSent    = unsafe.Offsetof(unix.TCPInfo{}.Notsent_bytes) + unsafe.Sizeof(uint32(0))
-)
-
 // Info читает TCP_INFO с проверкой, какие поля ядро действительно заполнило
-// (старые ядра отдают структуру короче).
+// (старые ядра отдают структуру короче). Разбор — DecodeTCPInfo по смещениям
+// uapi (tcpinfo.go); буфер — unix.TCPInfo (полная структура новых ядер).
 func (s *tcpSock) Info() (TCPInfo, error) {
 	var ti unix.TCPInfo
 	l := uint32(unsafe.Sizeof(ti))
@@ -199,23 +194,62 @@ func (s *tcpSock) Info() (TCPInfo, error) {
 	if serr != nil {
 		return TCPInfo{}, serr
 	}
-	info := TCPInfo{
-		RTT:          time.Duration(ti.Rtt) * time.Microsecond,
-		Unacked:      ti.Unacked,
-		Retrans:      ti.Retrans,
-		TotalRetrans: ti.Total_retrans,
-		Sacked:       ti.Sacked,
-		Lost:         ti.Lost,
-		RTO:          time.Duration(ti.Rto) * time.Microsecond,
-		SndMSS:       ti.Snd_mss,
-		HasAcked:     uintptr(l) >= offBytesAcked,
-		HasNotSent:   uintptr(l) >= offNotSent,
+	l = min(l, uint32(unsafe.Sizeof(ti)))
+	return DecodeTCPInfo(unsafe.Slice((*byte)(unsafe.Pointer(&ti)), l)), nil
+}
+
+// Keepalive читает настройки keepalive сокета.
+func (s *tcpSock) Keepalive() (Keepalive, error) {
+	var k Keepalive
+	var serr error
+	err := s.rc.Control(func(fd uintptr) {
+		get := func(level, opt int) int {
+			v, e := unix.GetsockoptInt(int(fd), level, opt)
+			if e != nil && serr == nil {
+				serr = e
+			}
+			return v
+		}
+		k.On = get(unix.SOL_SOCKET, unix.SO_KEEPALIVE) != 0
+		k.Idle = get(unix.IPPROTO_TCP, unix.TCP_KEEPIDLE)
+		k.Intvl = get(unix.IPPROTO_TCP, unix.TCP_KEEPINTVL)
+		k.Cnt = get(unix.IPPROTO_TCP, unix.TCP_KEEPCNT)
+	})
+	if err == nil {
+		err = serr
 	}
-	if info.HasAcked {
-		info.BytesAcked = ti.Bytes_acked
+	return k, err
+}
+
+// SetKeepalive — см. KeepaliveSock. Порядок: SO_KEEPALIVE, TCP_KEEPINTVL,
+// TCP_KEEPCNT, TCP_KEEPIDLE (net/ipv4/tcp.c: TCP_KEEPIDLE при включённом
+// keepalive взводит таймер на max(0, idle − время с последнего приёма)).
+// Ошибка — первая, но остальные параметры всё равно ставятся.
+func (s *tcpSock) SetKeepalive(k Keepalive) error {
+	var serr error
+	err := s.rc.Control(func(fd uintptr) {
+		set := func(level, opt, v int) {
+			if e := unix.SetsockoptInt(int(fd), level, opt, v); e != nil && serr == nil {
+				serr = e
+			}
+		}
+		on := 0
+		if k.On {
+			on = 1
+		}
+		set(unix.SOL_SOCKET, unix.SO_KEEPALIVE, on)
+		if k.Intvl > 0 {
+			set(unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, k.Intvl)
+		}
+		if k.Cnt > 0 {
+			set(unix.IPPROTO_TCP, unix.TCP_KEEPCNT, k.Cnt)
+		}
+		if k.Idle > 0 {
+			set(unix.IPPROTO_TCP, unix.TCP_KEEPIDLE, k.Idle)
+		}
+	})
+	if err == nil {
+		err = serr
 	}
-	if info.HasNotSent {
-		info.NotSent = ti.Notsent_bytes
-	}
-	return info, nil
+	return err
 }

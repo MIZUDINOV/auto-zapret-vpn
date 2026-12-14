@@ -75,7 +75,7 @@ func (h *epHarness) wakeup(now time.Time) {
 	h.wakes++
 	if h.tr.TakeConfirm() {
 		h.confirmed = true
-		if !h.tr.p.Lifetime {
+		if !h.tr.p.Lifetime && !h.tr.OnesieArmed() { // как watchBypass
 			h.stopped = true
 			return
 		}
@@ -1421,5 +1421,53 @@ func TestD2LaterFrom(t *testing.T) {
 	}
 	if d := d2LaterFrom(r); d != d2LaterMin {
 		t.Fatalf("не короче %v: %v", d2LaterMin, d)
+	}
+}
+
+// Точность тени быстрого D2-заголовки: обрыв по сроку без данных — верна;
+// данные после тени до срока — ошибка.
+func TestEpisodeHdrShadowAccuracy(t *testing.T) {
+	p := videoParams()
+	p.HeadersKill = ModeObserve
+	h := newEpHarness(p, tcpHealthy(epAt(500)))
+	handshake(h)
+	h.up(8500, epAt(500))
+	for i, l := range []int{19, 20, 28, 19} {
+		h.down(tlsRec(l), epAt(600+i*20))
+	}
+	h.advance(epAt(10000)) // тень в 1,7 с, RST по сроку в 2,0 с
+	h.tr.End(false, false, epAt(10000))
+	if r, w := h.tr.TakeHdrShadow(); r != 1 || w != 0 {
+		t.Fatalf("тень права: right %d wrong %d", r, w)
+	}
+
+	h = newEpHarness(p, tcpHealthy(epAt(500)))
+	handshake(h)
+	h.up(8500, epAt(500))
+	for i, l := range []int{19, 20, 28, 19} {
+		h.down(tlsRec(l), epAt(600+i*20))
+	}
+	h.advance(epAt(1800))           // тень в 1,7 с
+	h.down(recs(16000), epAt(1900)) // данные до срока D2
+	if r, w := h.tr.TakeHdrShadow(); r != 0 || w != 1 {
+		t.Fatalf("тень ошиблась: right %d wrong %d", r, w)
+	}
+}
+
+// Мелкая запись встала посередине на позднем запросе: сторож не должен крутиться
+// вхолостую (таймер на прошлое) — пробуждений немного.
+func TestEpisodeHdrNoSpin(t *testing.T) {
+	p := videoParams()
+	p.Lifetime = true
+	h := newEpHarness(p, tcpHealthy(epAt(0)))
+	handshake(h)
+	h.up(4100, epAt(300))
+	h.down(recs(16000, 16000, 16000, 16000, 16000), epAt(500))
+	w0 := h.wakes
+	h.up(8500, epAt(5000))
+	h.down(tlsRec(500)[:200], epAt(5100))
+	h.advance(epAt(60000))
+	if n := h.wakes - w0; n > 20 {
+		t.Fatalf("пробуждений %d — сторож крутится", n)
 	}
 }

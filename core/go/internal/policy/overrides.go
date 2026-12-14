@@ -50,6 +50,11 @@ type WatchOverride struct {
 	Sweep        *string   `json:"sweep,omitempty"`
 	NodeExempt   *[]string `json:"nodeExempt,omitempty"`
 	DeathDemotes *bool     `json:"deathDemotes,omitempty"`
+	OnesieCut    *string   `json:"onesieCut,omitempty"`
+	OnesieCutMs  *int      `json:"onesieCutMs,omitempty"`
+	OnesieCutAll *bool     `json:"onesieCutAll,omitempty"`
+	PathProbe    *string   `json:"pathProbe,omitempty"`
+	OnesieSpare  *string   `json:"onesieSpare,omitempty"`
 }
 
 // apply накладывает правку на w.
@@ -71,6 +76,15 @@ func (o *WatchOverride) apply(w *Watch) {
 	if o.DeathDemotes != nil {
 		w.DeathDemotes = *o.DeathDemotes
 	}
+	set(&w.OnesieCut, o.OnesieCut)
+	if o.OnesieCutMs != nil {
+		w.OnesieCutMs = *o.OnesieCutMs
+	}
+	if o.OnesieCutAll != nil {
+		w.OnesieCutAll = *o.OnesieCutAll
+	}
+	set(&w.PathProbe, o.PathProbe)
+	set(&w.OnesieSpare, o.OnesieSpare)
 }
 
 // ParseOverrides читает правки; пустая строка — без правок.

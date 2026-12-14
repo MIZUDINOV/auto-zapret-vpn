@@ -527,24 +527,44 @@ type bypassWatch struct {
 	lifetime  bool // судить каждый запрос всё время жизни (этап 1)
 	confirmed atomic.Bool
 	stalled   atomic.Bool
-	judged    atomic.Bool  // смерть уже учтена (сторож или итог) — один раз
-	node      *nodeCtx     // здоровье видеоузла (этап 2); nil или !ok — без учёта
-	ttfbMs    atomic.Int64 // от запроса до начала ответа; -1 — не было
+	judged    atomic.Bool               // смерть уже учтена (сторож или итог) — один раз
+	node      *nodeCtx                  // здоровье видеоузла (этап 2); nil или !ok — без учёта
+	ttfbMs    atomic.Int64              // от запроса до начала ответа; -1 — не было
+	host      string                    // SNI (стартовые узлы Onesie)
+	pathMode  Mode                      // проба пути при тишине (pathprobe.go): off|observe
+	probe     atomic.Pointer[pathProbe] // последняя проба пути соединения (прежние — по prev)
+	spared    bool                      // Onesie не рвём: счётчик уже учтён (только горутина сторожа)
 }
 
 func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, remote net.Conn, flow *relay.Flow, host string, wm policy.Watch) *bypassWatch {
 	strict := key.Group == "video" && isVideoNode(host)
 	// Этап 1: поздние запросы узлов видео по умолчанию судятся в тени (observe).
 	episodes, _ := ParseMode(wm.Episodes, ModeObserve)
-	headers, _ := ParseMode(wm.HeadersKill, ModeOff)
+	// Этап 3: быстрый D2-заголовки по умолчанию в тени (только узлы видео, ниже).
+	headers, _ := ParseMode(wm.HeadersKill, ModeObserve)
 	late, _ := ParseMode(wm.LateStall, ModeOff)
+	// F2: Onesie по сроку — по умолчанию тень (профиль стартовых запросов).
+	onesie, _ := ParseMode(wm.OnesieCut, ModeObserve)
+	pathMode := pathProbeMode(wm.PathProbe, strict)
 	lifetime := strict && episodes != ModeOff
 	if !strict { // быстрые правила — только для узлов видео (план, раздел 1.1)
-		headers, late = ModeOff, ModeOff
+		headers, late, onesie = ModeOff, ModeOff, ModeOff
 	}
-	w := &bypassWatch{key: key, id: id, dst: dst, remote: remote, flow: flow, strict: strict, lifetime: lifetime,
+	now := time.Now()
+	known := onesie != ModeOff && t.onesie.known(key.Net, host, now)
+	if onesie == ModeOn && !known && !wm.OnesieCutAll {
+		onesie = ModeObserve // режем только известные стартовые узлы сети
+	}
+	var gate func(time.Time) (time.Time, time.Time)
+	if onesie != ModeOff && host != "" {
+		// Режется старт, а не узел: прошлые кандидат и обрыв на узле сети.
+		gate = func(at time.Time) (time.Time, time.Time) { return t.onesie.cand(key.Net, host, at) }
+	}
+	w := &bypassWatch{key: key, id: id, dst: dst, remote: remote, flow: flow, strict: strict, lifetime: lifetime, host: host, pathMode: pathMode,
 		tr: newEpisodeTracker(epParams{Lifetime: lifetime, Strict: strict, D2First: t.d2For(key, strict), D2Later: t.d2LaterFor(key),
-			Episodes: episodes, HeadersKill: headers, LateStall: late, ConfirmNeed: t.confirmNeed(key)}, time.Now())}
+			Episodes: episodes, HeadersKill: headers, LateStall: late, ConfirmNeed: t.confirmNeed(key),
+			OnesieCut: onesie, OnesieCutAt: time.Duration(wm.OnesieCutMs) * time.Millisecond, OnesieKnown: known,
+			OnesieGate: gate, OnesieSpare: strict && wm.OnesieSpare == policy.WatchOn}, now)}
 	w.ttfbMs.Store(-1)
 	return w
 }
@@ -558,17 +578,20 @@ func isVideoNode(host string) bool {
 func (w *bypassWatch) observeUp(b []byte, now time.Time)   { w.tr.Up(len(b), now) }
 func (w *bypassWatch) observeDown(b []byte, now time.Time) { w.tr.Down(b, now) }
 
+// ensureSock — сокет для TCP_INFO (только в горутине сторожа); nil — нет.
+func (w *bypassWatch) ensureSock() desync.Sock {
+	if w.sock == nil && w.remote != nil {
+		if s, err := desync.NewSock(w.remote); err == nil {
+			w.sock = s
+		}
+	}
+	return w.sock
+}
+
 // tcpState — снимок TCP исходящего сокета для сторожа и журнала.
 func (w *bypassWatch) tcpState() (desync.TCPInfo, bool) {
-	if w.sock == nil {
-		if w.remote == nil {
-			return desync.TCPInfo{}, false
-		}
-		s, err := desync.NewSock(w.remote)
-		if err != nil {
-			return desync.TCPInfo{}, false
-		}
-		w.sock = s
+	if w.ensureSock() == nil {
+		return desync.TCPInfo{}, false
 	}
 	info, err := w.sock.Info()
 	return info, err == nil
@@ -594,6 +617,7 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 		reason := fmt.Sprintf("обход %s: %s", w.id, kind)
 		sess.reset.Store(&reason)
 		t.bypassDead(w, kind, detail)
+		w.pathProbeEnd() // идущая проба пути — последний снимок до обрыва
 		sess.abort()
 	}
 	st := t.cfg.Stats
@@ -615,6 +639,9 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 		right, wrong := tr.TakeShadow()
 		st.EpShadowRight.Add(int64(right))
 		st.EpShadowWrong.Add(int64(wrong))
+		hr, hw := tr.TakeHdrShadow()
+		st.EpHdrShadowRight.Add(int64(hr))
+		st.EpHdrShadowWrong.Add(int64(hw))
 	}
 	// Без Lifetime — как прежний сторож: первый запрос ждём не дольше watchIdleMax.
 	// С Lifetime ждать бесплатно (без таймера) — заранее открытые соединения тоже судятся.
@@ -644,7 +671,7 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 		served() // до выхода по подтверждению: иначе быстрый TTFB терялся
 		if tr.TakeConfirm() {
 			confirm()
-			if !w.lifetime {
+			if !w.lifetime && !tr.OnesieArmed() { // срок Onesie впереди — ждём его
 				return
 			}
 		}
@@ -677,7 +704,16 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 			tcp = w.tcpView()
 		}
 		v, next := tr.Check(now, tcp)
-		if v.Kind != vNone {
+		if v.Kind == vOnesieCut {
+			t.onesieCut(w, sess, v)
+			return
+		}
+		// Проба пути — до обрыва (kill ниже): снимок, пока сокет открыт.
+		if w.pathMode != ModeOff && silenceKind(v.Kind) {
+			t.pathProbeStart(w, v, done)
+		}
+		hdrShadow := v.Fast && v.Act == actShadow // тень быстрого D2-заголовки — свои счётчики
+		if v.Kind != vNone && !hdrShadow {
 			st.EpJudged.Add(1)
 			switch v.Kind {
 			case vD1:
@@ -709,7 +745,9 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 			kill(deathOf(v.Kind), v.Detail)
 			return
 		case actShadow:
-			st.EpShadowKills.Add(1)
+			if !hdrShadow && !v.Spared { // пощажённый Onesie — свои счётчики (OnesieSpare*)
+				st.EpShadowKills.Add(1)
+			}
 			// Тень сторожа (поздний запрос без ответа) — всё равно свидетельство
 			// молчания узла: жёсткое событие для здоровья (одно на соединение).
 			if (v.Kind == vD2None || v.Kind == vD1) && w.node != nil {
@@ -717,7 +755,17 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 					t.nodeReport(w.node, ev, "тень сторожа: "+v.Detail)
 				}
 			}
-			logx.Infof("сторож [%s] %s: тень — убил бы запрос №%d (%s): %s", w.key, w.dst, v.Pos, v.Kind, v.Detail)
+			mark := ""
+			if v.Spared {
+				// Onesie не рвём (watch.onesieSpare): RST заменён тенью — ни смерти,
+				// ни откладывания стратегии; здоровье узла — как у тени (выше).
+				mark = " (Onesie не рвём)"
+				if !w.spared {
+					w.spared = true
+					st.OnesieSparedKill.Add(1)
+				}
+			}
+			logx.Infof("сторож [%s] %s: тень — убил бы запрос №%d (%s)%s: %s", w.key, w.dst, v.Pos, v.Kind, mark, v.Detail)
 		case actNone:
 			if v.Kind != vNone && v.Kind != vServed {
 				logx.Infof("сторож [%s] %s: запрос №%d — %s (только журнал): %s", w.key, w.dst, v.Pos, v.Kind, v.Detail)
@@ -735,6 +783,123 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 			}
 		}
 		rearm(timer, next, now)
+	}
+}
+
+// pathProbeStart — проба пути на вердикте сторожа о тишине (pathprobe.go):
+// одна на эпизод (запрос №N), не больше одной идущей на соединение, в
+// пределах pathLim. Быстрый D2-заголовки в тени не пробуется: он часто
+// ошибается, а при настоящей тишине D2 по сроку того же запроса даст свой
+// вердикт. Только в горутине сторожа.
+func (t *Tunnel) pathProbeStart(w *bypassWatch, v verdict, done <-chan struct{}) {
+	if v.Fast && v.Act == actShadow {
+		return
+	}
+	prev := w.probe.Load()
+	if prev != nil {
+		if v.Pos <= prev.cause.Pos {
+			return // этот эпизод уже пробовали
+		}
+		if _, ended := prev.result(); !ended {
+			t.cfg.Stats.PathProbeBusy.Add(1)
+			return
+		}
+	}
+	now := time.Now()
+	if !t.pathLim.allow(now) {
+		t.cfg.Stats.PathProbeLimited.Add(1)
+		return
+	}
+	p := startPathProbe(w.ensureSock(), v, v.Act == actKill, now,
+		func(p *pathProbe, r pathResult) { t.pathProbeReport(w, p, r) })
+	p.prev = prev
+	w.probe.Store(p)
+	if _, ended := p.result(); !ended {
+		go p.run(pathProbeWait, done, t.ctx.Done())
+	}
+}
+
+// pathProbeReport — вывод пробы: счётчик и строка журнала (без содержимого
+// трафика: только числа TCP_INFO и времена).
+func (t *Tunnel) pathProbeReport(w *bypassWatch, p *pathProbe, r pathResult) {
+	st := t.cfg.Stats
+	switch r.V {
+	case pvDead:
+		st.PathProbeDead.Add(1)
+	case pvAliveSilent:
+		st.PathProbeAliveSilent.Add(1)
+	case pvNoKAAck:
+		st.PathProbeNoKeepaliveAck.Add(1)
+	case pvAliveData:
+		st.PathProbeAliveData.Add(1)
+	default:
+		st.PathProbeNoData.Add(1)
+	}
+	logx.Infof("сторож [%s] %s: проба пути: %s — повод %s №%d (%s)", w.key, w.dst, r, p.cause.Kind, p.cause.Pos, p.cause.Act)
+}
+
+// pathProbeEnd — соединение закрывается (relay.Opts.BeforeClose): последний
+// снимок пробы, пока сокет открыт.
+func (w *bypassWatch) pathProbeEnd() {
+	if p := w.probe.Load(); p != nil {
+		p.finish(time.Now())
+	}
+}
+
+// onesieCut — обрыв ответа Onesie по сроку (режим on): RST приложению, как у
+// смерти, но это не смерть — ни bypassDead, ни здоровья узла, ни откладывания
+// стратегии, ни замеров TTFB; afterBypass по sess.reset итог не судит.
+func (t *Tunnel) onesieCut(w *bypassWatch, sess *session, v verdict) {
+	if w.judged.Swap(true) {
+		return
+	}
+	reason := fmt.Sprintf("обход %s: %s %d мс", w.id, v.Kind, v.Since.Milliseconds())
+	sess.reset.Store(&reason)
+	// Повтор приложения к узлу после обрыва второй раз не режется (onesieRetryWin).
+	t.onesie.cutNote(w.key.Net, w.host, time.Now())
+	logx.Infof("сторож [%s] %s: %s — RST приложению (не смерть: узел и стратегия не трогаются): %s",
+		w.key, w.dst, v.Kind, v.Detail)
+	w.pathProbeEnd()
+	sess.abort()
+}
+
+// onesieEnd — итог профиля Onesie: счётчики и память стартовых узлов.
+func (t *Tunnel) onesieEnd(w *bypassWatch) {
+	r := w.tr.OnesieResult()
+	if !r.Cand {
+		return
+	}
+	st := t.cfg.Stats
+	st.OnesieSeen.Add(1)
+	if r.Known {
+		st.OnesieKnown.Add(1)
+	}
+	if r.WouldCut {
+		st.OnesieWouldCut.Add(1)
+	}
+	if r.Cut {
+		st.OnesieCut.Add(1)
+	}
+	if r.SelfEnd {
+		st.OnesieSelfEnd.Add(1)
+	}
+	if r.Spared {
+		st.OnesieSpared.Add(1)
+	}
+	if r.Repeat {
+		st.OnesieRepeat.Add(1)
+	}
+	if r.AfterCut {
+		st.OnesieRetryAfterCut.Add(1)
+	}
+	if r.SaveMs >= 0 {
+		st.OnesieSaveMsSum.Add(r.SaveMs)
+		st.OnesieSaveN.Add(1)
+	}
+	if r.Learn && t.onesie.learn(w.key.Net, w.host, time.Now()) {
+		st.OnesieLearned.Add(1)
+		logx.Infof("сторож [%s] %s: %s — стартовый узел Onesie сети запомнен (узлов в сети %d)",
+			w.key, w.dst, w.host, t.onesie.count(w.key.Net))
 	}
 }
 
@@ -790,6 +955,16 @@ func (t *Tunnel) afterBypass(w *bypassWatch, res relay.Result, sess *session, to
 	right, wrong := w.tr.TakeShadow()
 	t.cfg.Stats.EpShadowRight.Add(int64(right))
 	t.cfg.Stats.EpShadowWrong.Add(int64(wrong))
+	hr, hw := w.tr.TakeHdrShadow()
+	t.cfg.Stats.EpHdrShadowRight.Add(int64(hr))
+	t.cfg.Stats.EpHdrShadowWrong.Add(int64(hw))
+	switch w.tr.SpareOutcome() {
+	case spareServed:
+		t.cfg.Stats.OnesieSpareServed.Add(1)
+	case spareSilent:
+		t.cfg.Stats.OnesieSpareSilent.Add(1)
+	}
+	t.onesieEnd(w)
 	// Сервер действительно закрыл соединение без ответа — событие для здоровья
 	// узла, даже если смерть по прежним правилам не учитывается (тень поздних).
 	// Сброс сервером почти сразу после запроса (<1 с) — истечение простоявшего

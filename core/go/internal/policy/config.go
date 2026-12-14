@@ -119,7 +119,34 @@ type Watch struct {
 	// DeathDemotes — откат: D1/D2 два раза подряд снова откладывают стратегию
 	// (прежнее поведение). По умолчанию false.
 	DeathDemotes bool `json:"deathDemotes,omitempty"`
+	// OnesieCut — F2: обрыв ответа Onesie (первый запрос 6–16 КиБ к узлу видео)
+	// через OnesieCutMs после запроса, если ответ идёт с данными и сервер его не
+	// закончил. "" — observe (только профиль в журнале потока и счётчики).
+	// Режим on режет только стартовые узлы, уже известные в сети (сервер сам
+	// закончил ответ через 3,0–5,5 с); OnesieCutAll — резать и новые. Режется
+	// только старт: запрос 8–11 КиБ, без другого кандидата к узлу ближе 10 с и
+	// без обрыва на узле ближе 30 с (повтор приложения второй раз не режется).
+	OnesieCut    string `json:"onesieCut,omitempty"`
+	OnesieCutMs  int    `json:"onesieCutMs,omitempty"` // 0 — 2000; иначе onesieCutMsMin…onesieCutMsMax
+	OnesieCutAll bool   `json:"onesieCutAll,omitempty"`
+	// PathProbe — проба пути при тишине узла видео (тень: на исход соединения
+	// не влияет): снимок TCP_INFO на вердикте сторожа и, если наши данные все
+	// подтверждены, keepalive на ~2 с — жив ли путь к серверу. "" — observe;
+	// только off|observe (действия у пробы нет).
+	PathProbe string `json:"pathProbe,omitempty"`
+	// OnesieSpare — опыт ABBA: запрос Onesie (первый запрос 8–11 КиБ свежего
+	// соединения к узлу видео) не рвать — RST-вердикты сторожа по нему (D1,
+	// D2-пусто, D2-заголовки, быстрый и по сроку) пишутся тенью «(Onesie не
+	// рвём)», без смерти и откладывания стратегии; сервер закончит или закроет
+	// сам. Прочие запросы и соединения — как прежде. Только off|on; "" — off.
+	OnesieSpare string `json:"onesieSpare,omitempty"`
 }
+
+// Пределы Watch.OnesieCutMs.
+const (
+	onesieCutMsMin = 500
+	onesieCutMsMax = 6000
+)
 
 // maxNodeExempt — предел списка Watch.NodeExempt.
 const maxNodeExempt = 64
@@ -136,6 +163,8 @@ func (w Watch) validate(add func(format string, a ...any)) {
 		{"quarantine", w.Quarantine, true},
 		{"chronic", w.Chronic, true},
 		{"sweep", w.Sweep, true},
+		{"onesieCut", w.OnesieCut, true},
+		{"pathProbe", w.PathProbe, false},
 	}
 	for _, m := range modes {
 		switch m.v {
@@ -151,6 +180,14 @@ func (w Watch) validate(add func(format string, a ...any)) {
 				add("bypass.watch.%s: неверный режим %q (off|observe)", m.name, m.v)
 			}
 		}
+	}
+	switch w.OnesieSpare {
+	case "", WatchOff, WatchOn:
+	default:
+		add("bypass.watch.onesieSpare: неверный режим %q (off|on)", w.OnesieSpare)
+	}
+	if w.OnesieCutMs != 0 && (w.OnesieCutMs < onesieCutMsMin || w.OnesieCutMs > onesieCutMsMax) {
+		add("bypass.watch.onesieCutMs: %d вне %d…%d", w.OnesieCutMs, onesieCutMsMin, onesieCutMsMax)
 	}
 	if len(w.NodeExempt) > maxNodeExempt {
 		add("bypass.watch.nodeExempt: больше %d узлов: %d", maxNodeExempt, len(w.NodeExempt))

@@ -37,6 +37,9 @@ package tunnel
 // судится он (перекрытие H2); срок D2 у №≥2 — D2Later; после подтверждения
 // сторож не выходит. Режимы: Episodes — действия по поздним (№≥2) D1/D2-пусто;
 // HeadersKill — быстрый D2-заголовки; LateStall — поздний D3. observe → actShadow.
+// OnesieCut — обрыв ответа Onesie по сроку (onesie.go): тень — только профиль.
+// OnesieSpare — запрос Onesie (№1 свежего строгого соединения, 8–11 КиБ) не
+// рвём: RST-вердикты D1/D2 по нему становятся тенью (onesieSpare).
 //
 // Константы tlsBigRecord и tlsTrackMax — в tlsrec.go (перенести сюда вместе
 // с удалением tlsTracker).
@@ -136,6 +139,18 @@ type epParams struct {
 	HeadersKill      Mode  // быстрый D2-заголовки
 	LateStall        Mode  // поздний D3
 	ConfirmNeed      int64 // байт вниз для подтверждения стратегии (confirmVideo/confirmOther)
+	// OnesieCut — профиль и обрыв ответа Onesie (onesie.go): off — без профиля,
+	// observe — только профиль, on — обрыв в OnesieCutAt после запроса (ноль — onesieCutDef).
+	OnesieCut   Mode
+	OnesieCutAt time.Duration
+	OnesieKnown bool // узел соединения известен как стартовый (для журнала и счётчиков)
+	// OnesieGate — кандидат с запросом в at отмечается на узле; ответ — прошлые
+	// кандидат и обрыв на узле (onesieHosts.cand). nil — без памяти узлов.
+	OnesieGate func(at time.Time) (prevCand, prevCut time.Time)
+	// OnesieSpare — Watch.OnesieSpare=on: эпизод №1, похожий на Onesie
+	// (onesieSpare), RST не получает — D1, D2-пусто и D2-заголовки (и быстрый, и
+	// по сроку) по нему выдаются тенью с Spared. Остальные эпизоды — как прежде.
+	OnesieSpare bool
 }
 
 // recParser — границы TLS-записей сервера за всё соединение (без предела):
@@ -253,6 +268,7 @@ const (
 	vD2Hdr
 	vD3
 	vLateStall
+	vOnesieCut // Onesie по сроку (onesie.go): не смерть, не событие узла
 )
 
 func (k verdictKind) String() string {
@@ -269,6 +285,8 @@ func (k verdictKind) String() string {
 		return "D3 встал посреди записи"
 	case vLateStall:
 		return "поздний D3"
+	case vOnesieCut:
+		return "Onesie по сроку"
 	}
 	return "нет"
 }
@@ -307,6 +325,8 @@ type verdict struct {
 	Since  time.Duration
 	TTFB   time.Duration
 	Detail string
+	Fast   bool // быстрый D2-заголовки (не по сроку D2)
+	Spared bool // RST по запросу Onesie заменён тенью (OnesieSpare)
 }
 
 type episode struct {
@@ -324,6 +344,8 @@ type episode struct {
 	shadowAt              time.Time // когда выдана тень
 	late                  bool      // №1, открытый после подтверждения или долгого простоя: судится как поздний
 	hdrDone, lateDone     bool
+	hdrShadow, hdrScored  bool      // тень быстрого D2-заголовки; её точность уже учтена
+	hdrAt                 time.Time // когда выдана тень быстрого D2-заголовки
 }
 
 // episodeTracker — см. заголовок файла. Все методы потокобезопасны.
@@ -352,6 +374,7 @@ type episodeTracker struct {
 	kill, final              verdict
 	shadows                  int
 	shadowRight, shadowWrong int // точность тени D1/D2: данных так и не было / потом пришли
+	hdrRight, hdrWrong       int // точность тени быстрого D2-заголовки
 	// Эпизод с тенью, заменённый следующим: ответ на него может прийти позже
 	// (мультиплексирование H2) — ждём до pendUntil, прежде чем считать тень верной.
 	pendActive          bool
@@ -363,6 +386,14 @@ type episodeTracker struct {
 	next                time.Time // срок, взведённый сторожем по последнему Check
 	wakePend            bool
 	wake                chan struct{}
+	os                  onesieProf // профиль Onesie (onesie.go)
+	// spareFresh — №1 открыт первым запросом свежего соединения (условия
+	// onesieOpen) при OnesieSpare; firstSpared — по №1 выдана тень вместо RST;
+	// spared — таких вердиктов (для Summary); spareOut — исход пощажённого №1
+	// (End): spareServed — данные всё же пошли, spareSilent — так и не пошли.
+	spareFresh, firstSpared bool
+	spared                  int
+	spareOut                int
 }
 
 func newEpisodeTracker(p epParams, now time.Time) *episodeTracker {
@@ -371,6 +402,9 @@ func newEpisodeTracker(p epParams, now time.Time) *episodeTracker {
 	}
 	if p.D2Later <= 0 {
 		p.D2Later = d2Max
+	}
+	if p.OnesieCutAt <= 0 {
+		p.OnesieCutAt = onesieCutDef
 	}
 	return &episodeTracker{p: p, wake: make(chan struct{}, 1), start: now}
 }
@@ -418,10 +452,12 @@ func (t *episodeTracker) Up(n int, now time.Time) {
 	wake := false
 	if prev < epSmallMin && bu >= epSmallMin {
 		t.smal++
+		t.onesieSmall(bat)
 	}
 	if prev < epReqMin && bu >= epReqMin {
 		t.smal--
 		t.reqs++
+		t.onesieUp(bat)
 		if t.canOpen(bat) {
 			t.openEpisode(bat, bu)
 			wake = t.signal()
@@ -445,14 +481,41 @@ func (t *episodeTracker) canOpen(now time.Time) bool {
 	}
 	// Пока действует окно прежнего сторожа для №1 (D3 первых 64 КиБ до
 	// подтверждения) — новых эпизодов нет: поведение №1 не меняется.
-	if t.n >= 1 && !t.firstLate && !t.confirmed && now.Before(t.firstAt.Add(epWindow)) {
+	// Исключение: №1 — Onesie, по которому RST заменён тенью, и ответа на него
+	// так и не было, — его окно уже ничего не защищает, а следующие запросы
+	// судятся как обычно (как если бы сторож его оборвал, но соединение живо).
+	if t.n >= 1 && !t.firstLate && !t.confirmed && !(t.firstSpared && !t.firstServed) &&
+		now.Before(t.firstAt.Add(epWindow)) {
 		return false
 	}
 	// Пока старший без ответа (и не осуждён), судится он: тишина всего соединения.
 	return !t.open || t.cur.served || t.cur.judged || t.isUpload(&t.cur)
 }
 
+// scoreHdr — эпизод с тенью быстрого D2-заголовки закончился без данных
+// (обрыв по сроку, замена следующим, конец соединения): тень права. Под t.mu.
+func (t *episodeTracker) scoreHdr(e *episode, serverClosed bool, now time.Time) {
+	if e.hdrShadow && !e.hdrScored && !e.served {
+		e.hdrScored = true
+		// Как у тени D1/D2: закрыло само приложение или пришёл новый запрос вскоре
+		// после тени — исход неизвестен (ответ мог ещё прийти), не считаем.
+		if serverClosed || t.killed || !now.Before(e.hdrAt.Add(shadowScoreWindow)) {
+			t.hdrRight++
+		}
+	}
+}
+
+// TakeHdrShadow — точность тени быстрого D2-заголовки с прошлого вызова.
+func (t *episodeTracker) TakeHdrShadow() (right, wrong int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	right, wrong = t.hdrRight, t.hdrWrong
+	t.hdrRight, t.hdrWrong = 0, 0
+	return
+}
+
 func (t *episodeTracker) openEpisode(at time.Time, up int64) {
+	t.scoreHdr(&t.cur, false, at)
 	if c := &t.cur; c.shadowed && !c.scored && !c.served {
 		// Заменяется эпизод с тенью: ответ на него может прийти позже — в ожидание.
 		if t.pendActive {
@@ -470,8 +533,38 @@ func (t *episodeTracker) openEpisode(at time.Time, up int64) {
 		// D2Later, без D1): прежний сторож к этому времени уже вышел.
 		t.firstLate = t.p.Lifetime && (t.confirmed || at.Sub(t.start) > epIdleMax)
 		t.cur.late = t.firstLate
+		// Свежесть — как у кандидата Onesie (onesieOpen), но без режима OnesieCut.
+		t.spareFresh = t.p.OnesieSpare && t.p.Strict && t.smal == 0 && !t.confirmed && at.Sub(t.start) <= epIdleMax
+		t.onesieOpen(at)
 	}
 }
+
+// onesieSpare — эпизод e — запрос Onesie, который не рвём (OnesieSpare): №1
+// свежего строгого соединения (spareFresh), всплеск запроса в окне обрыва
+// onesieCutUpMin…onesieCutUpMax (как у onesie.go). Размер — всплеск e.up на
+// момент вердикта: D1 судится не раньше epD1Min (300 мс) после начала всплеска,
+// D2 — по сроку, быстрый D2-заголовки — после ответа сервера, так что запрос
+// (приложение пишет его одним куском) к вердикту уже ушёл целиком. Под t.mu.
+func (t *episodeTracker) onesieSpare(e *episode) bool {
+	return e.n == 1 && t.spareFresh && e.up >= onesieCutUpMin && e.up <= onesieCutUpMax
+}
+
+// Исход пощажённого Onesie (episodeTracker.spareOut).
+const (
+	spareServed = 1 // данные всё же пошли: RST был бы ошибкой
+	spareSilent = 2 // данных так и не было
+)
+
+// SpareOutcome — исход пощажённого Onesie №1 после End: spareServed,
+// spareSilent или 0 (не щадили).
+func (t *episodeTracker) SpareOutcome() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.spareOut
+}
+
+// spareKind — вердикты, которые OnesieSpare заменяет тенью.
+func spareKind(k verdictKind) bool { return k == vD1 || k == vD2None || k == vD2Hdr }
 
 // later — эпизод судится как поздний.
 func (e *episode) later() bool { return e.n > 1 || e.late }
@@ -526,12 +619,16 @@ func (t *episodeTracker) Down(b []byte, now time.Time) {
 		return
 	}
 	t.mu.Lock()
+	prevRecs := t.rec.recs
 	t.rec.feed(b)
 	prev := t.down
 	t.down += int64(len(b))
 	t.lastDown = now
-	t.scorePend(now, false)
 	wake := false
+	if t.os.state == osPending || t.os.state == osCand {
+		t.onesieDown(now, prev, prevRecs)
+	}
+	t.scorePend(now, false)
 	if !t.confirmed && t.p.ConfirmNeed > 0 && t.down >= t.p.ConfirmNeed {
 		t.confirmed, t.confirmPend = true, true
 		wake = true
@@ -547,6 +644,10 @@ func (t *episodeTracker) Down(b []byte, now time.Time) {
 				if e.shadowed && !e.scored { // «убил бы», а данные пришли — тень ошиблась
 					e.scored = true
 					t.shadowWrong++
+				}
+				if e.hdrShadow && !e.hdrScored { // быстрый D2-заголовки убил бы зря
+					e.hdrScored = true
+					t.hdrWrong++
 				}
 				if e.n == 1 {
 					t.firstServed = true
@@ -650,7 +751,24 @@ func (t *episodeTracker) Done() bool {
 	if t.killed {
 		return true
 	}
-	return (t.done || (!t.p.Lifetime && t.confirmed)) && !t.confirmPend && t.nServed == 0
+	return (t.done || (!t.p.Lifetime && t.confirmed)) && !t.confirmPend && t.nServed == 0 && !t.onesieArmed()
+}
+
+// EOF — сторона штатно закончила передачу (relay.Opts.ObserveEOF): server —
+// FIN сервера. Время конца ответа Onesie — отсюда, а не из End (после FIN
+// relay ждёт приложение до halfCloseIdle); FIN снимает срок Onesie.
+func (t *episodeTracker) EOF(server bool, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.onesieEOF(server, now)
+}
+
+// OnesieArmed — режим on ждёт срока Onesie: сторожу без Lifetime рано выходить
+// по подтверждению.
+func (t *episodeTracker) OnesieArmed() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.onesieArmed()
 }
 
 // Episodes — судимых эпизодов.
@@ -691,7 +809,17 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 	if t.killed || t.done || !t.open {
 		return verdict{}, time.Time{}
 	}
+	// Onesie по сроку (режим on) — раньше прочих правил: ответ уже идёт с
+	// данными, и прочие правила по нему не сработают.
+	ov, odl := t.onesieCheck(now)
+	if ov.Kind != vNone {
+		t.killed, t.kill = true, ov
+		return ov, time.Time{}
+	}
 	if !t.p.Lifetime && t.confirmed { // прежний сторож выходил при подтверждении
+		if !odl.IsZero() {
+			return verdict{}, odl // но срок Onesie ещё впереди
+		}
 		t.done = true
 		return verdict{}, time.Time{}
 	}
@@ -702,10 +830,16 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 			next = at
 		}
 	}
+	if !odl.IsZero() {
+		soon(odl)
+	}
 	var best verdict
 	var bestFlag *bool
 	have := false
 	offer := func(v verdict, flag *bool) {
+		if v.Act == actKill && spareKind(v.Kind) && t.onesieSpare(e) {
+			v.Act, v.Spared = actShadow, true // Onesie не рвём: тень вместо RST
+		}
 		if have && v.Act <= best.Act {
 			soon(now) // сработало, но слабее выбранного — на следующей проверке
 			return
@@ -821,13 +955,17 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 				}
 			}
 			// Быстрый D2-заголовки: служебные записи дочитаны, сокет пуст, тишина.
-			if t.p.HeadersKill != ModeOff && !e.hdrDone && resp > 0 && e.up >= hdrReqMin && recs >= 1 && !t.rec.broken &&
-				!t.rec.complete() {
+			// После срока D2 (judged) быстрое правило уже не нужно — и не будит сторожа.
+			if t.p.HeadersKill != ModeOff && !e.hdrDone && !e.judged && resp > 0 && e.up >= hdrReqMin && recs >= 1 &&
+				!t.rec.broken && !t.rec.complete() {
 				// Кусок кончился посреди записи: следующие куски не будят сторожа —
-				// проверить ещё раз после положенной тишины.
-				soon(t.lastDown.Add(hdrQuiet))
+				// проверить ещё раз после положенной тишины (только если она впереди:
+				// иначе таймер на прошлое крутил бы сторожа вхолостую).
+				if q := t.lastDown.Add(hdrQuiet); q.After(now) {
+					soon(q)
+				}
 			}
-			if t.p.HeadersKill != ModeOff && !e.hdrDone && resp > 0 && e.up >= hdrReqMin && recs >= 1 && t.rec.complete() {
+			if t.p.HeadersKill != ModeOff && !e.hdrDone && !e.judged && resp > 0 && e.up >= hdrReqMin && recs >= 1 && t.rec.complete() {
 				due := e.at.Add(hdrMinAge)
 				if q := t.lastDown.Add(hdrQuiet); q.After(due) {
 					due = q
@@ -837,7 +975,7 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 					soon(due)
 				case tcp.OK && tcp.Unacked == 0 && tcp.NotSent == 0:
 					v := base
-					v.Kind, v.Act = vD2Hdr, modeAct(t.p.HeadersKill)
+					v.Kind, v.Act, v.Fast = vD2Hdr, modeAct(t.p.HeadersKill), true
 					v.Detail = fmt.Sprintf("запрос №%d %s: заголовки ↓%s в %d записях, тишина %d мс через %d мс",
 						e.n, flowSize(e.up), flowSize(resp), recs, quiet.Milliseconds(), since.Milliseconds())
 					offer(v, &e.hdrDone)
@@ -853,10 +991,24 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 			return best, time.Time{}
 		}
 		*bestFlag = true
+		if best.Spared {
+			t.spared++
+			if e.n == 1 {
+				t.firstSpared = true
+			}
+		}
 		if best.Act == actShadow {
 			t.shadows++
+		}
+		// Пощажённый Onesie — не тень режима observe: точность «убил бы» по нему
+		// не смешиваем с EpShadow*/EpHdrShadow* (по ним решают Episodes/HeadersKill),
+		// его исход — отдельно (spareOut в End).
+		if best.Act == actShadow && !best.Spared {
 			if bestFlag == &e.judged {
 				e.shadowed, e.shadowAt = true, now
+			}
+			if bestFlag == &e.hdrDone {
+				e.hdrShadow, e.hdrAt = true, now
 			}
 		}
 	}
@@ -905,8 +1057,19 @@ func (t *episodeTracker) End(serverRST, serverFIN bool, now time.Time) verdict {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.scoreShadow(&t.cur, serverRST || serverFIN, now)
+	t.scoreHdr(&t.cur, serverRST || serverFIN, now)
 	t.scorePend(now, serverRST || serverFIN || !now.Before(t.pendUntil))
 	t.pendActive = false
+	if t.firstSpared && t.spareOut == 0 {
+		// Данные по пощажённому Onesie (ответ мог попасть и в №2 — тогда по
+		// подтверждению) — RST был бы ошибкой; иначе сервер так и молчал.
+		if t.firstServed || t.confirmed {
+			t.spareOut = spareServed
+		} else {
+			t.spareOut = spareSilent
+		}
+	}
+	t.onesieFinal(serverRST, serverFIN, now)
 	if t.killed || t.n == 0 || !(serverRST || serverFIN) {
 		t.done = true
 		return verdict{}
@@ -971,6 +1134,15 @@ func (t *episodeTracker) Summary() string {
 	}
 	if t.shadows > 0 {
 		fmt.Fprintf(&b, ", тень %d", t.shadows)
+	}
+	if t.spared > 0 {
+		fmt.Fprintf(&b, ", Onesie не рвём %d", t.spared)
+		switch t.spareOut {
+		case spareServed:
+			b.WriteString(" — данные пошли")
+		case spareSilent:
+			b.WriteString(" — данных нет")
+		}
 	}
 	switch {
 	case t.killed:

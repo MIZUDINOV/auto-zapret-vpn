@@ -376,8 +376,19 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			tl.down(b, now)
 		}
 	}
+	// Конец передачи стороны — время FIN для профиля Onesie (итог соединения
+	// после FIN сервера ждёт приложение до halfCloseIdle).
+	var observeEOF func(string)
+	if watch != nil {
+		observeEOF = func(side string) { watch.tr.EOF(side == relay.SideServer, time.Now()) }
+	}
 	if watch == nil && tl == nil {
 		observeUp, observeDown = nil, nil
+	}
+	// Перед закрытием сокета — последний снимок пробы пути (pathprobe.go).
+	var beforeClose func()
+	if watch != nil {
+		beforeClose = watch.pathProbeEnd
 	}
 	res := relay.TCP(client, remote, relay.Opts{
 		Flow:          &sess.flow,
@@ -388,6 +399,8 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		PrefixDown:    serverFirst,
 		ObserveDown:   observeDown,
 		ObserveUp:     observeUp,
+		ObserveEOF:    observeEOF,
+		BeforeClose:   beforeClose,
 	})
 	end := time.Now()
 	st.TCPActive.Add(-1)
@@ -417,6 +430,12 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		if watch != nil {
 			if s := watch.tr.Summary(); s != "" {
 				flowInfo += "; " + s
+			}
+			if s := watch.tr.OnesieSummary(); s != "" {
+				flowInfo += "; " + s
+			}
+			if p := watch.probe.Load(); p != nil {
+				flowInfo += "; " + p.summary(pathProbeSummaryWait)
 			}
 		}
 	}

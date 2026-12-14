@@ -77,6 +77,14 @@ type Opts struct {
 	ObserveDown func([]byte)
 	// ObserveUp — так же байты приложения (включая PrefixUp) до записи серверу.
 	ObserveUp func([]byte)
+	// ObserveEOF — сторона side (SideApp/SideServer) штатно закончила передачу:
+	// EOF прочитан, до полузакрытия второй. Только TCP; не должен блокироваться.
+	ObserveEOF func(side string)
+	// BeforeClose — один раз, синхронно, перед тем как relay закроет или
+	// оборвёт соединения (первая ошибка, простой после полузакрытия, конец
+	// обоих направлений): сокеты ещё открыты. Только TCP; должен быть быстрым.
+	// Принудительный обрыв снаружи (session.abort) его не вызывает.
+	BeforeClose func()
 }
 
 // Result — итог пересылки для журнала.
@@ -121,7 +129,13 @@ func TCP(client, remote net.Conn, o Opts) Result {
 		done     = make(chan struct{})
 		eofOnce  sync.Once
 		watchdog sync.Once
+		closing  sync.Once
 	)
+	beforeClose := func() {
+		if o.BeforeClose != nil {
+			closing.Do(o.BeforeClose)
+		}
+	}
 	conns := map[string]net.Conn{SideApp: client, SideServer: remote}
 	other := map[string]string{SideApp: SideServer, SideServer: SideApp}
 
@@ -135,6 +149,7 @@ func TCP(client, remote net.Conn, o Opts) Result {
 		failed = true
 		res.Err, res.ErrSide = err, side
 		mu.Unlock()
+		beforeClose()
 		if side == "" {
 			Abort(client)
 			Abort(remote)
@@ -178,6 +193,9 @@ func TCP(client, remote net.Conn, o Opts) Result {
 			fail(dstSide, werr) // получатель сломался
 		default:
 			// Источник штатно закончил передачу.
+			if o.ObserveEOF != nil {
+				o.ObserveEOF(d.name)
+			}
 			eofOnce.Do(func() { res.FirstEOF = d.name })
 			if cw, ok := dst.(closeWriter); ok && cw.CloseWrite() == nil {
 				startWatchdog()
@@ -206,6 +224,7 @@ func TCP(client, remote net.Conn, o Opts) Result {
 	out := res
 	mu.Unlock()
 	close(done)
+	beforeClose()
 	client.Close()
 	remote.Close()
 

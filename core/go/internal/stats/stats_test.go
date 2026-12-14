@@ -51,7 +51,9 @@ func TestCounters(t *testing.T) {
 func TestSnapshotHasEveryCounter(t *testing.T) {
 	var c Counters
 	s := c.Snapshot()
-	for _, k := range []string{"quicRejected", "quicFallbacks", "dnsTypeA", "dnsTypeAAAA", "tcpTotal", "echSeen", "ownerUnknown", "blocked", "halfCloseIdles", "dnsBlockedByResolver"} {
+	for _, k := range []string{"quicRejected", "quicFallbacks", "dnsTypeA", "dnsTypeAAAA", "tcpTotal", "echSeen", "ownerUnknown", "blocked", "halfCloseIdles", "dnsBlockedByResolver",
+		"onesieSeen", "onesieKnown", "onesieWouldCut", "onesieCut", "onesieSelfEnd", "onesieSpared", "onesieRepeat", "onesieRetryAfterCut", "onesieSaveMsSum", "onesieSaveN", "onesieLearned", "onesieSparedKill", "onesieSpareServed", "onesieSpareSilent",
+		"pathProbeDead", "pathProbeAliveSilent", "pathProbeNoKeepaliveAck", "pathProbeAliveData", "pathProbeNoData", "pathProbeLimited", "pathProbeBusy"} {
 		if _, ok := s[k]; !ok {
 			t.Errorf("snapshot lacks %q", k)
 		}

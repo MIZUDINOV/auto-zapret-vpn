@@ -119,6 +119,10 @@ type Tunnel struct {
 
 	parsedMu sync.Mutex
 	parsed   *parsedStrategies // разобранные стратегии текущих настроек
+
+	onesie onesieHosts // стартовые узлы Onesie по сетям (onesie.go)
+
+	pathLim pathLimiter // общий предел проб пути (pathprobe.go)
 }
 
 func Start(cfg Config) (*Tunnel, error) {

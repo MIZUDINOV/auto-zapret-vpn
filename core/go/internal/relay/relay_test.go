@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -251,4 +252,97 @@ func TestTCPDownWriteAt(t *testing.T) {
 	if flow.Up.Load() != 0 {
 		t.Fatalf("вверх ничего не шло, а Up=%d", flow.Up.Load())
 	}
+}
+
+// ObserveEOF видит штатный конец передачи каждой стороны в момент чтения EOF,
+// а не в конце всего соединения (после FIN сервера приложение ещё может писать).
+func TestTCPObserveEOF(t *testing.T) {
+	app, client := tcpPair(t)
+	remote, server := tcpPair(t)
+	var mu sync.Mutex
+	var sides []string
+	eof := make(chan string, 2)
+	done := make(chan Result, 1)
+	go func() {
+		done <- TCP(client, remote, Opts{ObserveEOF: func(side string) {
+			mu.Lock()
+			sides = append(sides, side)
+			mu.Unlock()
+			eof <- side
+		}})
+	}()
+	server.Write([]byte("onesie"))
+	server.CloseWrite()
+	select {
+	case s := <-eof:
+		if s != SideServer {
+			t.Fatalf("первым %q", s)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("нет EOF сервера")
+	}
+	if got, err := io.ReadAll(app); err != nil || string(got) != "onesie" {
+		t.Fatalf("app got %q, %v", got, err)
+	}
+	app.Write([]byte("bye"))
+	app.CloseWrite()
+	io.ReadAll(server)
+	select {
+	case res := <-done:
+		if res.Err != nil || res.FirstEOF != SideServer {
+			t.Fatalf("result %+v", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay did not finish")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sides) != 2 || sides[1] != SideApp {
+		t.Fatalf("стороны %v", sides)
+	}
+}
+
+// BeforeClose — один раз и пока сокет сервера ещё открыт: при ошибке (сброс
+// приложением), при штатном конце обеих сторон.
+func TestTCPBeforeClose(t *testing.T) {
+	run := func(t *testing.T, finish func(app, server *net.TCPConn)) {
+		app, client := tcpPair(t)
+		remote, server := tcpPair(t)
+		var calls atomic.Int32
+		var openAt atomic.Bool
+		done := make(chan Result, 1)
+		go func() {
+			done <- TCP(client, remote, Opts{BeforeClose: func() {
+				calls.Add(1)
+				// Сокет сервера ещё открыт: чтение его параметров удаётся.
+				rc, err := remote.SyscallConn()
+				openAt.Store(err == nil && rc.Control(func(uintptr) {}) == nil)
+			}})
+		}()
+		app.Write([]byte("x"))
+		buf := make([]byte, 1)
+		io.ReadFull(server, buf)
+		finish(app, server)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("relay did not finish")
+		}
+		if calls.Load() != 1 || !openAt.Load() {
+			t.Fatalf("вызовов %d, сокет открыт %v", calls.Load(), openAt.Load())
+		}
+	}
+	t.Run("сброс приложением", func(t *testing.T) {
+		run(t, func(app, _ *net.TCPConn) { app.SetLinger(0); app.Close() })
+	})
+	t.Run("штатный конец", func(t *testing.T) {
+		run(t, func(app, server *net.TCPConn) {
+			app.CloseWrite()
+			server.CloseWrite()
+			io.ReadAll(app)
+		})
+	})
+	t.Run("сброс сервером", func(t *testing.T) {
+		run(t, func(_, server *net.TCPConn) { server.SetLinger(0); server.Close() })
+	})
 }
