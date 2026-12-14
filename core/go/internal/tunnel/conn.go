@@ -326,13 +326,41 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	relayDone := make(chan struct{})
 	var watch *bypassWatch
 	if winner != "" {
-		watch = &bypassWatch{key: bypassKey, id: winner, dst: dst, upBase: sess.flow.Up.Load(), remote: remote}
-		watch.ttfbMs.Store(-1)
+		watch = newBypassWatch(bypassKey, winner, dst, sess.flow.Up.Load(), remote, first.Host)
 		go t.watchBypass(watch, &sess.flow, relayDone, sess)
 	}
-	var observeDown func([]byte)
-	if watch != nil {
-		observeDown = watch.tls.Feed
+	// Хронология потока — для сервисов с обходом (диагностика старта видео).
+	var tl *flowTimeline
+	if dec.Bypass {
+		tl = newFlowTimeline(start)
+	}
+	skipUp := len(first.Raw) // ClientHello без обхода — не запрос приложения
+	observeUp := func(b []byte) {
+		if skipUp > 0 { // вызовы вверх идут по порядку из одной горутины
+			n := min(skipUp, len(b))
+			skipUp -= n
+			b = b[n:]
+		}
+		if len(b) == 0 {
+			return
+		}
+		if watch != nil {
+			watch.observeUp(b)
+		}
+		if tl != nil {
+			tl.Up(b)
+		}
+	}
+	observeDown := func(b []byte) {
+		if watch != nil {
+			watch.observeDown(b)
+		}
+		if tl != nil {
+			tl.Down(b)
+		}
+	}
+	if watch == nil && tl == nil {
+		observeUp, observeDown = nil, nil
 	}
 	res := relay.TCP(client, remote, relay.Opts{
 		Flow:          &sess.flow,
@@ -342,7 +370,9 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		PrefixUp:      first.Raw,
 		PrefixDown:    serverFirst,
 		ObserveDown:   observeDown,
+		ObserveUp:     observeUp,
 	})
+	end := time.Now()
 	st.TCPActive.Add(-1)
 	close(relayDone)
 	if watch != nil {
@@ -357,9 +387,13 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	if res.Err == relay.ErrHalfCloseIdle {
 		st.HalfCloseIdles.Add(1)
 	}
-	logx.Infof("tcp [%s] %s %s%s: подкл. %d мс%s, ↑%s ↓%s, %s, %s",
+	flowInfo := ""
+	if tl != nil {
+		flowInfo = " | " + tl.Summary(end)
+	}
+	logx.Infof("tcp [%s] %s %s%s: подкл. %d мс%s, ↑%s ↓%s, %s, %s%s",
 		who(label, in.App), dst, out, bypassMark(dec, bypassInfo), connectMs, firstInfo(first, serverFirst, bypassInfo != ""),
-		size(res.Up), size(res.Down), time.Since(start).Round(100*time.Millisecond), endReason(res, sess))
+		size(res.Up), size(res.Down), end.Sub(start).Round(100*time.Millisecond), endReason(res, sess), flowInfo)
 }
 
 // who — метка для журнала с приложением: «YouTube·video host (приложение+SNI)»

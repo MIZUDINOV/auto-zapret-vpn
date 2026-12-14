@@ -71,6 +71,8 @@ type Opts struct {
 	// ObserveDown — видит байты сервера (включая PrefixDown) до записи
 	// приложению; не должен блокироваться. nil — не нужно.
 	ObserveDown func([]byte)
+	// ObserveUp — так же байты приложения (включая PrefixUp) до записи серверу.
+	ObserveUp func([]byte)
 }
 
 // Result — итог пересылки для журнала.
@@ -87,7 +89,7 @@ type direction struct {
 	bytes    *atomic.Int64
 	counters []*atomic.Int64
 	pkts     *atomic.Int64 // только UDP
-	observe  func([]byte)  // только TCP вниз: наблюдатель (Opts.ObserveDown)
+	observe  func([]byte)  // только TCP: наблюдатель (Opts.ObserveUp / ObserveDown)
 }
 
 // TCP копирует данные в обе стороны до конца обоих направлений.
@@ -180,7 +182,7 @@ func TCP(client, remote net.Conn, o Opts) Result {
 		}
 	}
 
-	up := direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts, nil}
+	up := direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts, o.ObserveUp}
 	down := direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts, o.ObserveDown}
 	// Сначала байты, прочитанные до relay: ответ сервера приложению, затем
 	// первый пакет приложения серверу.

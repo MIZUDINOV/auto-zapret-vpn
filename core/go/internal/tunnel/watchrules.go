@@ -1,0 +1,63 @@
+package tunnel
+
+// Чистая логика сторожа без gVisor: тесты идут и на Windows.
+
+import (
+	"slices"
+	"time"
+)
+
+const (
+	watchTick = 50 * time.Millisecond
+	d2Max     = 2 * time.Second
+	d2Min     = 1000 * time.Millisecond
+	// d2MinVideo — для узлов видео ниже не опускаться: холодный кэш GGC отвечает
+	// и за 1,3 с, а ложный обрыв видео дороже лишних долей секунды.
+	d2MinVideo = 1500 * time.Millisecond
+	// d2Samples — сколько замеров TTFB нужно, чтобы сократить срок D2.
+	d2Samples = 16
+	// respStartedMin — для невидео: столько байт после запроса — начало ответа
+	// (служебные записи NewSessionTicket/SETTINGS обычно короче).
+	respStartedMin = 1 << 10
+	// respBigVideo — для видео ответ начался, если пришла запись с данными
+	// (tlsBigRecord) или столько байт: служебные записи TLS/HTTP2 после запроса
+	// (билеты, SETTINGS, ответные HEADERS) бывают в сумме до ~5–6 КБ.
+	respBigVideo = 16 << 10
+)
+
+// respStarted — начался ли ответ: resp байт после запроса, big — записей с
+// данными после запроса. Для узлов видео (strict) служебные записи ответом не считаются.
+func respStarted(strict bool, resp int64, big int, tlsOK bool) bool {
+	if !strict || !tlsOK {
+		return resp > respStartedMin
+	}
+	return big > 0 || resp >= respBigVideo
+}
+
+// ttfbRing — последние замеры TTFB (от запроса до начала ответа) одной сети и
+// группы: по ним срок D2 = RTT + p95, вместо общих 2 с.
+type ttfbRing struct {
+	v    [64]time.Duration
+	n, i int
+}
+
+func (r *ttfbRing) add(d time.Duration) {
+	r.v[r.i] = d
+	r.i = (r.i + 1) % len(r.v)
+	r.n = min(r.n+1, len(r.v))
+}
+
+func (r *ttfbRing) p95() time.Duration {
+	s := append([]time.Duration(nil), r.v[:r.n]...)
+	slices.Sort(s)
+	return s[min(len(s)-1, len(s)*95/100)]
+}
+
+// d2From — срок D2 по замерам TTFB (TTFB уже включает RTT): p95 с запасом
+// 25 % и два тика сторожа, в пределах [floor, d2Max]; мало замеров — d2Max.
+func d2From(r *ttfbRing, floor time.Duration) time.Duration {
+	if r == nil || r.n < d2Samples {
+		return d2Max
+	}
+	return min(max(r.p95()*5/4+2*watchTick, floor), d2Max)
+}

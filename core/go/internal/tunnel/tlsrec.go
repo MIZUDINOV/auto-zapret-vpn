@@ -14,7 +14,13 @@ type tlsTracker struct {
 	hdrN   int
 	remain int  // байт до конца текущей записи
 	broken bool // поток не похож на TLS — следить бессмысленно
+	big    int  // записей длиной ≥ tlsBigRecord (данные ответа, а не служебные)
+	recs   int  // всего заголовков записей
 }
+
+// tlsBigRecord — запись такой длины уже несёт данные ответа: служебные записи
+// после рукопожатия (NewSessionTicket, SETTINGS/WINDOW_UPDATE HTTP/2) короче.
+const tlsBigRecord = 1 << 10
 
 const tlsTrackMax = 64 << 10
 
@@ -43,7 +49,31 @@ func (t *tlsTracker) Feed(b []byte) {
 			return
 		}
 		t.remain = int(t.hdr[3])<<8 | int(t.hdr[4])
+		t.recs++
+		if t.remain >= tlsBigRecord {
+			t.big++
+		}
 	}
+}
+
+// Big — сколько записей с данными ответа (≥ tlsBigRecord) начато; Records — всего.
+func (t *tlsTracker) Big() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.big
+}
+
+func (t *tlsTracker) Records() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.recs
+}
+
+// Broken — поток не похож на TLS.
+func (t *tlsTracker) Broken() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.broken
 }
 
 // Incomplete: в пределах отслеживания запись начата и не дочитана.

@@ -23,3 +23,17 @@ func TestTLSTracker(t *testing.T) {
 		t.Fatal("non-TLS tracked")
 	}
 }
+
+func TestTLSTrackerBig(t *testing.T) {
+	var tr tlsTracker
+	tr.Feed(tlsRec(250))
+	tr.Feed(tlsRec(40))
+	if tr.Big() != 0 || tr.Records() != 2 {
+		t.Fatal(tr.Big(), tr.Records())
+	}
+	b := tlsRec(16000)
+	tr.Feed(b[:10]) // заголовок уже виден
+	if tr.Big() != 1 || !tr.Incomplete() {
+		t.Fatal(tr.Big())
+	}
+}

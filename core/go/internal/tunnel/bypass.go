@@ -484,8 +484,8 @@ func describeAttempts(as []bypass.Attempt) string {
 //
 //	D1 — запрос не подтверждён сервером, и ядро уже повторяло отправку: через
 //	     RTO + 50 мс (не меньше d1Min) после запроса;
-//	D2 — запрос подтверждён, ответа нет: через d2Wait (пока без замера TTFB —
-//	     прежние 2 с);
+//	D2 — запрос подтверждён, ответа нет: через d2For — по замеренным TTFB
+//	     этой сети и группы (RTT + p95), в пределах [d2Min, d2Max];
 //	D3 — ответ встал посреди TLS-записи (первые 64 КиБ): через d3Quiet тишины.
 //
 // D1/D2 — свойство узла (в подбор группы не идут), D3 — возможно, стратегии.
@@ -493,12 +493,12 @@ const (
 	reqMin  = 1 << 10
 	reqMax  = 64 << 10
 	d1Min   = 300 * time.Millisecond
-	d2Wait  = 2 * time.Second
 	d3Quiet = 500 * time.Millisecond
-	// respStarted — сколько байт после запроса считать началом ответа: служебные
-	// записи (NewSessionTicket TLS 1.3, SETTINGS HTTP/2) ответом не являются.
-	respStarted = 1 << 10
-	watchTick   = 50 * time.Millisecond
+	// watchIdleMax — сколько сторож ждёт первый запрос по открытому заранее
+	// соединению; deathsToDemote — смертей D1/D2 подряд до откладывания стратегии.
+	watchIdleMax   = 2 * time.Minute
+	deathsToDemote = 2
+	// watchTick, d2Max/d2Min, respStartedMin, respBigVideo — в watchrules.go.
 	// nodeBadTTL — сколько не начинать со стратегии, не прошедшей на узле
 	// (подсети): ТСПУ, по отчётам, помнит неудачи по адресу ~10 минут, и каждая
 	// лишняя попытка — повод для DPI.
@@ -526,7 +526,73 @@ type bypassWatch struct {
 	downAtReq atomic.Int64 // байт вниз до запроса (для afterBypass)
 	confirmed atomic.Bool
 	stalled   atomic.Bool
-	ttfbMs    atomic.Int64 // от запроса до первого байта ответа; -1 — не было
+	ttfbMs    atomic.Int64 // от запроса до начала ответа; -1 — не было
+	respSeen  atomic.Bool  // ответ начался (по правилу respStarted)
+	strict    bool         // узел видео (rr*---sn-*): служебные записи — не ответ
+
+	// Запрос и база «до запроса» снимаются в момент, когда байты приложения
+	// переходят reqMin (observeUp): клиент шлёт Finished и запрос только после
+	// всего полёта сервера, так что сертификаты в «ответ» не попадают.
+	upSeen, downSeen    atomic.Int64 // байт после ClientHello / вниз (наблюдатели)
+	reqAtNano           atomic.Int64
+	bigAtReq, recsAtReq atomic.Int64
+	reqCh               chan struct{} // закрывается при запросе
+	judged              atomic.Bool   // смерть уже учтена (сторож или итог) — один раз
+
+	// Всплеск байт вверх (только горутина вверх): запрос — всплеск ≥ reqMin
+	// после байт вниз или паузы ≥ flowBurstGap, а не накопленные байты.
+	burstUp, burstDown int64
+	burstLast          time.Time
+	burstAt            time.Time
+	requested          bool
+}
+
+func newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, upBase int64, remote net.Conn, host string) *bypassWatch {
+	w := &bypassWatch{key: key, id: id, dst: dst, upBase: upBase, remote: remote, reqCh: make(chan struct{}),
+		strict: key.Group == "video" && isVideoNode(host)}
+	w.ttfbMs.Store(-1)
+	return w
+}
+
+// isVideoNode — узел раздачи видео (не redirector и не прочие *.googlevideo.com).
+func isVideoNode(host string) bool {
+	return strings.HasSuffix(host, ".googlevideo.com") && strings.Contains(host, "---sn-")
+}
+
+// observeUp / observeDown — наблюдатели relay (вверх — без ClientHello: он ушёл в Establish).
+func (w *bypassWatch) observeUp(b []byte) {
+	w.upSeen.Add(int64(len(b)))
+	if w.requested {
+		return
+	}
+	now := time.Now()
+	down := w.downSeen.Load()
+	if w.burstAt.IsZero() || down != w.burstDown || now.Sub(w.burstLast) >= flowBurstGap {
+		w.burstAt, w.burstUp, w.burstDown = now, 0, down
+	}
+	w.burstUp += int64(len(b))
+	w.burstLast = now
+	if w.burstUp >= reqMin {
+		w.requested = true
+		w.downAtReq.Store(down)
+		w.bigAtReq.Store(int64(w.tls.Big()))
+		w.recsAtReq.Store(int64(w.tls.Records()))
+		w.reqAtNano.Store(w.burstAt.UnixNano())
+		close(w.reqCh)
+	}
+}
+
+// started — начался ли ответ на запрос (для сторожа и итога соединения).
+func (w *bypassWatch) started() bool {
+	if w.respSeen.Load() {
+		return true
+	}
+	return respStarted(w.strict, w.downSeen.Load()-w.downAtReq.Load(), w.tls.Big()-int(w.bigAtReq.Load()), !w.tls.Broken())
+}
+
+func (w *bypassWatch) observeDown(b []byte) {
+	w.tls.Feed(b)
+	w.downSeen.Add(int64(len(b)))
 }
 
 // tcpState — снимок TCP исходящего сокета для сторожа и журнала.
@@ -548,89 +614,125 @@ func (w *bypassWatch) tcpState() (desync.TCPInfo, bool) {
 // watchBypass подтверждает стратегию, когда по соединению реально пошли
 // данные, и обрывает соединение, если оно умерло после рукопожатия: такая
 // стратегия на этом узле не работает, а приложение быстрее переподключится.
+// Окно суда отсчитывается от запроса (а не от открытия: приложение заранее
+// открывает соединения и шлёт запрос позже).
 func (t *Tunnel) watchBypass(w *bypassWatch, f *relay.Flow, done <-chan struct{}, sess *session) {
 	need := t.confirmNeed(w.key)
-	tick := time.NewTicker(watchTick)
-	defer tick.Stop()
-	deadline := time.Now().Add(confirmWindow)
 	var reqAt time.Time
 	var reqInfo desync.TCPInfo // TCP в момент запроса: от него судим D1
 	var haveReqInfo bool
-	prevDown := f.Down.Load()
+	confirm := func() {
+		w.confirmed.Store(true)
+		t.confirm(w.key, w.id)
+		t.markNodeGood(w.key.Net, w.dst, w.id)
+	}
 	kill := func(kind deathKind, detail string) {
+		if w.judged.Swap(true) {
+			return
+		}
 		w.stalled.Store(true)
 		reason := fmt.Sprintf("обход %s: %s", w.id, kind)
 		sess.reset.Store(&reason)
 		t.bypassDead(w, kind, detail)
 		sess.abort()
 	}
+	// До запроса — без частых тиков (заранее открытые соединения ждут долго):
+	// раз в секунду проверяем подтверждение.
+	idle := time.NewTimer(watchIdleMax)
+	slow := time.NewTicker(time.Second)
+	stopIdle := func() { idle.Stop(); slow.Stop() }
+wait:
+	for {
+		select {
+		case <-w.reqCh:
+			break wait
+		case <-done:
+			stopIdle()
+			if f.Down.Load() >= need {
+				confirm()
+			}
+			return
+		case <-t.ctx.Done():
+			stopIdle()
+			return
+		case <-idle.C:
+			stopIdle()
+			return
+		case <-slow.C:
+			if f.Down.Load() >= need {
+				stopIdle()
+				confirm()
+				return
+			}
+		}
+	}
+	stopIdle()
+	reqAt = time.Unix(0, w.reqAtNano.Load())
+	deadline := reqAt.Add(confirmWindow)
+	reqInfo, haveReqInfo = w.tcpState()
+	d2 := t.d2For(w.key, w.strict)
+	tick := time.NewTicker(watchTick)
+	defer tick.Stop()
 	for {
 		select {
 		case <-done:
 			if f.Down.Load() >= need {
-				w.confirmed.Store(true)
-				t.confirm(w.key, w.id)
-				t.markNodeGood(w.key.Net, w.dst, w.id)
+				confirm()
 			}
 			return
 		case <-t.ctx.Done():
 			return
 		case <-tick.C:
-			now := time.Now()
-			up, down := f.Up.Load(), f.Down.Load()
-			if down >= need {
-				w.confirmed.Store(true)
-				t.confirm(w.key, w.id)
-				t.markNodeGood(w.key.Net, w.dst, w.id)
-				return
-			}
-			sent := up - w.upBase
-			if reqAt.IsZero() && sent >= reqMin {
-				// Байты, пришедшие в этот же тик, — уже ответ: база — прошлый тик.
-				reqAt = now
-				w.downAtReq.Store(prevDown)
-				reqInfo, haveReqInfo = w.tcpState()
-			}
-			prevDown = down
-			if reqAt.IsZero() || sent >= reqMax { // нет запроса или долгая отправка — не судим
-				if now.After(deadline) {
-					return
-				}
-				continue
-			}
-			since := now.Sub(reqAt)
-			resp := down - w.downAtReq.Load()
-			if resp > respStarted {
-				if w.ttfbMs.Load() < 0 {
-					w.ttfbMs.Store(since.Milliseconds())
-				}
-				quiet := now.Sub(time.Unix(0, f.LastDown.Load()))
-				if quiet >= d3Quiet && w.tls.Incomplete() {
-					kill(deathD3, fmt.Sprintf("ответ %s и встал на %d мс посреди TLS-записи", size(resp), quiet.Milliseconds()))
-					return
-				}
-			} else {
-				info, ok := w.tcpState()
-				switch {
-				// D1: после запроса подтверждение не сдвинулось, был повтор, данные
-				// не подтверждены — дольше RTO + 50 мс.
-				case ok && haveReqInfo && info.Unacked > 0 && info.BytesAcked == reqInfo.BytesAcked &&
-					info.TotalRetrans > reqInfo.TotalRetrans && since >= max(info.RTO+50*time.Millisecond, d1Min):
-					kill(deathD1, fmt.Sprintf("запрос %s не подтверждён, повторов +%d, rto %d мс, через %d мс", size(sent),
-						info.TotalRetrans-reqInfo.TotalRetrans, info.RTO.Milliseconds(), since.Milliseconds()))
-					return
-				case since >= d2Wait:
-					detail := fmt.Sprintf("запрос %s, ответа нет %d мс", size(sent), since.Milliseconds())
-					if ok && haveReqInfo {
-						detail += fmt.Sprintf(", неподтв. %d, повторов +%d", info.Unacked, info.TotalRetrans-reqInfo.TotalRetrans)
-					}
-					kill(deathD2, detail)
-					return
-				}
-			}
+		}
+		now := time.Now()
+		if f.Down.Load() >= need {
+			confirm()
+			return
+		}
+		sent := w.upSeen.Load()
+		if sent >= reqMax { // долгая отправка — не судим
 			if now.After(deadline) {
 				return
 			}
+			continue
+		}
+		since := now.Sub(reqAt)
+		resp := w.downSeen.Load() - w.downAtReq.Load()
+		if w.started() {
+			if !w.respSeen.Swap(true) {
+				w.ttfbMs.Store(since.Milliseconds())
+				t.noteTTFB(w.key, since)
+				t.clearDeaths(w.key.Net, w.dst, w.id) // узел отвечает — счёт смертей заново
+			}
+			quiet := now.Sub(time.Unix(0, f.LastDown.Load()))
+			if quiet >= d3Quiet && w.tls.Incomplete() {
+				kill(deathD3, fmt.Sprintf("ответ %s и встал на %d мс посреди TLS-записи", size(resp), quiet.Milliseconds()))
+				return
+			}
+		} else {
+			info, ok := w.tcpState()
+			switch {
+			// D1: после запроса подтверждение не сдвинулось, был повтор, данные
+			// не подтверждены — дольше RTO + 50 мс.
+			case ok && haveReqInfo && info.Unacked > 0 && info.BytesAcked == reqInfo.BytesAcked &&
+				info.TotalRetrans > reqInfo.TotalRetrans && since >= max(info.RTO+50*time.Millisecond, d1Min):
+				kill(deathD1, fmt.Sprintf("запрос %s не подтверждён, повторов +%d, rto %d мс, через %d мс", size(sent),
+					info.TotalRetrans-reqInfo.TotalRetrans, info.RTO.Milliseconds(), since.Milliseconds()))
+				return
+			case since >= d2:
+				// Срок вышел без ответа: замер TTFB «не меньше» — чтобы срок D2 мог расти.
+				t.noteTTFBCensored(w.key, since*3/2)
+				detail := fmt.Sprintf("запрос %s, ответа нет %d мс (срок %d мс), после запроса ↓%s в %d записях", size(sent),
+					since.Milliseconds(), d2.Milliseconds(), size(resp), int64(w.tls.Records())-w.recsAtReq.Load())
+				if ok && haveReqInfo {
+					detail += fmt.Sprintf(", неподтв. %d, повторов +%d", info.Unacked, info.TotalRetrans-reqInfo.TotalRetrans)
+				}
+				kill(deathD2, detail)
+				return
+			}
+		}
+		if now.After(deadline) {
+			return
 		}
 	}
 }
@@ -645,36 +747,125 @@ func (t *Tunnel) confirmNeed(k bypass.Key) int64 {
 // afterBypass — итог соединения с обходом: сервер оборвал или закрыл его после
 // запроса приложения раньше, чем отдал confirm-порог, — смерть после рукопожатия.
 func (t *Tunnel) afterBypass(w *bypassWatch, res relay.Result, sess *session, took time.Duration) {
-	if w.confirmed.Load() || w.stalled.Load() || sess.reset.Load() != nil || took > confirmWindow {
+	if w.confirmed.Load() || w.stalled.Load() || sess.reset.Load() != nil {
 		return
 	}
-	if res.Up-w.upBase < reqMin || res.Down >= t.confirmNeed(w.key) {
+	reqNano := w.reqAtNano.Load()
+	if reqNano == 0 || time.Since(time.Unix(0, reqNano)) > confirmWindow || res.Down >= t.confirmNeed(w.key) {
 		return
 	}
 	if res.ErrSide == relay.SideServer || (res.Err == nil && res.FirstEOF == relay.SideServer) {
 		kind := deathD2
-		if w.ttfbMs.Load() >= 0 && res.Down-w.downAtReq.Load() > respStarted {
-			kind = deathD3 // ответ начался и оборвался
+		if w.started() {
+			// Ответ начался. Штатное закрытие сервером на границе TLS-записи
+			// (ответ дочитан) — не смерть; оборван сбросом или посреди записи — D3.
+			if res.ErrSide != relay.SideServer && !w.tls.Incomplete() {
+				return
+			}
+			kind = deathD3
 		}
-		t.bypassDead(w, kind, fmt.Sprintf("сервер оборвал через %s: запрос %s, ответ %s",
-			took.Round(100*time.Millisecond), size(res.Up-w.upBase), size(res.Down)))
+		if w.judged.Swap(true) {
+			return
+		}
+		t.bypassDead(w, kind, fmt.Sprintf("сервер оборвал через %s (после запроса %s): запрос %s, ответ %s",
+			took.Round(100*time.Millisecond), time.Since(time.Unix(0, reqNano)).Round(100*time.Millisecond),
+			size(w.upSeen.Load()), size(res.Down)))
 	}
 }
 
 // bypassDead учитывает смерть соединения после рукопожатия. D1/D2 («ответа
-// нет совсем») — свойство узла: только память узла. D3 (встал посреди записи)
-// может зависеть от стратегии: в подбор группы (с весом, см. Selector).
+// нет совсем») — свойство узла, а не стратегии: стратегию не откладываем
+// (иначе следующее соединение к узлу начнёт с менее проверенной и с двумя
+// попытками). D3 (встал посреди записи) может зависеть от стратегии: она
+// откладывается на узле и идёт в подбор группы (с весом, см. Selector).
 func (t *Tunnel) bypassDead(w *bypassWatch, kind deathKind, detail string) {
 	st := t.cfg.Stats
 	st.BypassDead.Add(1)
-	t.markNodeBad(w.key.Net, w.dst, w.id)
 	t.noteDeath(w.key.Net, w.dst)
-	if kind == deathD3 && t.netKey() == w.key.Net {
-		t.cfg.Selector.ReportAt(w.key, w.id, bypass.FailStall, w.dst.Addr().String())
+	note := "стратегия не виновата — узел"
+	if kind != deathD3 {
+		// Две смерти D1/D2 подряд на узле с той же стратегией — всё же откладываем
+		// её: вдруг виновата она (например, DPI прочёл имя).
+		if n := t.deathStreak(w.key.Net, w.dst, w.id); n >= deathsToDemote {
+			t.markNodeBad(w.key.Net, w.dst, w.id)
+			note = fmt.Sprintf("%d-я подряд на узле — стратегия %s отложена на %s", n, w.id, nodeBadTTL)
+		}
+	}
+	if kind == deathD3 {
+		t.markNodeBad(w.key.Net, w.dst, w.id)
+		note = fmt.Sprintf("стратегия %s на этом узле отложена на %s", w.id, nodeBadTTL)
+		if t.netKey() == w.key.Net {
+			t.cfg.Selector.ReportAt(w.key, w.id, bypass.FailStall, w.dst.Addr().String())
+		}
 	}
 	logx.Every("bypass-dead "+w.key.Service+"·"+w.key.Group+" "+w.dst.Addr().String(), 10*time.Second, logx.Info,
-		"обход [%s] %s: смерть после рукопожатия — %s: %s (стратегия %s на этом узле отложена на %s)",
-		w.key, w.dst, kind, detail, w.id, nodeBadTTL)
+		"обход [%s] %s: смерть после рукопожатия — %s: %s (%s)", w.key, w.dst, kind, detail, note)
+}
+
+// noteTTFBCensored — ответа не дождались за d: «TTFB не меньше d». Пишется
+// несколько раз, чтобы срок D2 быстро вырос, если он оказался мал.
+func (t *Tunnel) noteTTFBCensored(k bypass.Key, d time.Duration) {
+	for range 4 {
+		t.noteTTFB(k, d)
+	}
+}
+
+func (t *Tunnel) noteTTFB(k bypass.Key, d time.Duration) {
+	t.hopsMu.Lock()
+	defer t.hopsMu.Unlock()
+	key := k.Net + "|" + k.Group
+	r := t.ttfb[key]
+	if r == nil {
+		if len(t.ttfb) > 64 {
+			clear(t.ttfb)
+		}
+		r = &ttfbRing{}
+		t.ttfb[key] = r
+	}
+	r.add(d)
+}
+
+// d2For — срок D2 для сети и группы: p95 TTFB (TTFB уже включает RTT) плюс
+// запас на тик сторожа, в пределах [d2Min, d2Max]; мало замеров — d2Max.
+func (t *Tunnel) d2For(k bypass.Key, strict bool) time.Duration {
+	t.hopsMu.Lock()
+	defer t.hopsMu.Unlock()
+	floor := d2Min
+	if strict {
+		floor = d2MinVideo
+	}
+	return d2From(t.ttfb[k.Net+"|"+k.Group], floor)
+}
+
+// clearDeaths — узел ответил на этой стратегии: счёт смертей подряд заново.
+func (t *Tunnel) clearDeaths(nk string, dst netip.AddrPort, id string) {
+	t.hopsMu.Lock()
+	defer t.hopsMu.Unlock()
+	delete(t.deaths, nodeKey(nk, dst)+"|"+id)
+}
+
+// deathStreak считает смерти D1/D2 подряд для узла и стратегии (окно
+// nodeBadTTL); успех на узле (markNodeGood) сбрасывает счёт.
+func (t *Tunnel) deathStreak(nk string, dst netip.AddrPort, id string) int {
+	t.hopsMu.Lock()
+	defer t.hopsMu.Unlock()
+	k := nodeKey(nk, dst) + "|" + id
+	e := t.deaths[k]
+	if time.Since(e.at) > nodeBadTTL {
+		e.n = 0
+	}
+	e.n++
+	e.at = time.Now()
+	if len(t.deaths) > 2048 {
+		clear(t.deaths)
+	}
+	t.deaths[k] = e
+	return e.n
+}
+
+type deathCount struct {
+	n  int
+	at time.Time
 }
 
 // noteDeath / sinceDeath — для замера, через сколько приложение переподключается
@@ -770,6 +961,7 @@ func (t *Tunnel) markNodeGood(nk string, dst netip.AddrPort, id string) {
 	// Данные пошли — значит, на узле стратегия работает: снимаем отметку о
 	// случайной смерти параллельного соединения.
 	delete(t.nodeBad, nodeKey(nk, dst)+"|"+id)
+	delete(t.deaths, nodeKey(nk, dst)+"|"+id)
 }
 
 // nodeGoodFirst ставит первой стратегию, недавно давшую данные на этом узле
