@@ -54,6 +54,12 @@ const (
 	epWindow  = 20 * time.Second       // окно суда №1 и итога (End) от запроса
 	epD3Quiet = 500 * time.Millisecond // D3: тишина посреди записи
 	epD1Min   = 300 * time.Millisecond // D1: не раньше
+	// epIdleMax — №1 позже этого после создания (заранее открытое соединение)
+	// судится как поздний (прежний сторож ждал первый запрос не дольше).
+	epIdleMax = 2 * time.Minute
+	// shadowScoreWindow — сколько ждать ответа на запрос с тенью, прежде чем
+	// считать тень верной.
+	shadowScoreWindow = 5 * time.Second
 	// epReqMin — всплеск вверх от этого размера — запрос (эпизод судится);
 	// мельче — служебные кадры (WINDOW_UPDATE, PING, SETTINGS).
 	epReqMin = 1 << 10
@@ -293,6 +299,8 @@ type verdict struct {
 	Kind   verdictKind
 	Act    act
 	Pos    int
+	Late   bool // судился как поздний (№≥2 или №1 после подтверждения/простоя)
+	Ambig  bool // Served при ожидающей тени: ответ мог быть на прежний запрос — не замер
 	Up     int64
 	Resp   int64
 	Recs   int64
@@ -310,8 +318,11 @@ type episode struct {
 	haveBase              bool
 	served                bool
 	servedAt              time.Time
-	noD1                  bool // подтверждение сдвинулось (или нет базы) — D1 уже невозможен
-	judged                bool // D1/D2 выдан как тень или журнал — дальше только Served
+	noD1                  bool      // подтверждение сдвинулось (или нет базы) — D1 уже невозможен
+	judged                bool      // D1/D2 выдан как тень или журнал — дальше только Served
+	shadowed, scored      bool      // «убил бы» (тень D1/D2); точность тени уже учтена
+	shadowAt              time.Time // когда выдана тень
+	late                  bool      // №1, открытый после подтверждения или долгого простоя: судится как поздний
 	hdrDone, lateDone     bool
 }
 
@@ -332,29 +343,36 @@ type episodeTracker struct {
 	smal int  // малых всплесков
 
 	// Эпизод №1 — для End (прежний afterBypass судит по первому запросу).
-	firstAt                 time.Time
-	firstDownAt, firstBigAt int64
-	firstServed             bool
-	confirmed, confirmPend  bool
-	killed, done            bool
-	kill, final             verdict
-	shadows                 int
-	servedQ                 [servedQ]verdict
-	nServed, servedLost     int
-	next                    time.Time // срок, взведённый сторожем по последнему Check
-	wakePend                bool
-	wake                    chan struct{}
+	firstAt                  time.Time
+	firstDownAt, firstBigAt  int64
+	firstServed              bool
+	firstLate                bool
+	confirmed, confirmPend   bool
+	killed, done             bool
+	kill, final              verdict
+	shadows                  int
+	shadowRight, shadowWrong int // точность тени D1/D2: данных так и не было / потом пришли
+	// Эпизод с тенью, заменённый следующим: ответ на него может прийти позже
+	// (мультиплексирование H2) — ждём до pendUntil, прежде чем считать тень верной.
+	pendActive          bool
+	pendDownAt, pendBg  int64
+	pendUntil           time.Time
+	start               time.Time // создание трекера (простой до первого запроса)
+	servedQ             [servedQ]verdict
+	nServed, servedLost int
+	next                time.Time // срок, взведённый сторожем по последнему Check
+	wakePend            bool
+	wake                chan struct{}
 }
 
 func newEpisodeTracker(p epParams, now time.Time) *episodeTracker {
-	_ = now // время создания пока не нужно: сроки — от запросов
 	if p.D2First <= 0 {
 		p.D2First = d2Max
 	}
 	if p.D2Later <= 0 {
 		p.D2Later = d2Max
 	}
-	return &episodeTracker{p: p, wake: make(chan struct{}, 1)}
+	return &episodeTracker{p: p, wake: make(chan struct{}, 1), start: now}
 }
 
 // Wake — канал пробуждения сторожа (см. заголовок файла).
@@ -404,7 +422,7 @@ func (t *episodeTracker) Up(n int, now time.Time) {
 	if prev < epReqMin && bu >= epReqMin {
 		t.smal--
 		t.reqs++
-		if t.canOpen() {
+		if t.canOpen(bat) {
 			t.openEpisode(bat, bu)
 			wake = t.signal()
 		}
@@ -418,24 +436,61 @@ func (t *episodeTracker) Up(n int, now time.Time) {
 }
 
 // canOpen — открыть ли новый эпизод на всплеске ≥ epReqMin.
-func (t *episodeTracker) canOpen() bool {
+func (t *episodeTracker) canOpen(now time.Time) bool {
 	if t.killed || t.done {
 		return false
 	}
 	if !t.p.Lifetime {
 		return t.n == 0
 	}
+	// Пока действует окно прежнего сторожа для №1 (D3 первых 64 КиБ до
+	// подтверждения) — новых эпизодов нет: поведение №1 не меняется.
+	if t.n >= 1 && !t.firstLate && !t.confirmed && now.Before(t.firstAt.Add(epWindow)) {
+		return false
+	}
 	// Пока старший без ответа (и не осуждён), судится он: тишина всего соединения.
 	return !t.open || t.cur.served || t.cur.judged || t.isUpload(&t.cur)
 }
 
 func (t *episodeTracker) openEpisode(at time.Time, up int64) {
+	if c := &t.cur; c.shadowed && !c.scored && !c.served {
+		// Заменяется эпизод с тенью: ответ на него может прийти позже — в ожидание.
+		if t.pendActive {
+			t.shadowRight++ // прежнее ожидание вытеснено без данных
+		}
+		c.scored = true
+		t.pendActive, t.pendDownAt, t.pendBg, t.pendUntil = true, c.downAt, c.bigAt, c.shadowAt.Add(shadowScoreWindow)
+	}
 	t.n++
 	t.cur = episode{n: t.n, at: at, up: up, downAt: t.down, recsAt: t.rec.recs, bigAt: t.rec.big}
 	t.open = true
 	if t.n == 1 {
 		t.firstAt, t.firstDownAt, t.firstBigAt = at, t.down, t.rec.big
+		// После подтверждения или долгого простоя №1 судится как поздний (Episodes,
+		// D2Later, без D1): прежний сторож к этому времени уже вышел.
+		t.firstLate = t.p.Lifetime && (t.confirmed || at.Sub(t.start) > epIdleMax)
+		t.cur.late = t.firstLate
 	}
+}
+
+// later — эпизод судится как поздний.
+func (e *episode) later() bool { return e.n > 1 || e.late }
+
+// scorePend — ожидание по заменённому эпизоду с тенью: ответ пришёл — тень
+// ошиблась; срок вышел без ответа — права. Под t.mu.
+func (t *episodeTracker) scorePend(now time.Time, final bool) {
+	if !t.pendActive {
+		return
+	}
+	switch {
+	case respStarted(t.p.Strict, t.down-t.pendDownAt, int(t.rec.big-t.pendBg), !t.rec.broken):
+		t.shadowWrong++
+	case final || !now.Before(t.pendUntil):
+		t.shadowRight++
+	default:
+		return
+	}
+	t.pendActive = false
 }
 
 // isUpload — запрос-выгрузка не судится: для №1 — как прежде, всего вверх ≥ epReqMax.
@@ -448,7 +503,7 @@ func (t *episodeTracker) isUpload(e *episode) bool {
 
 // legacyStall — для эпизода действует прежний D3 (первые 64 КиБ, тишина epD3Quiet).
 func (t *episodeTracker) legacyStall(e *episode, now time.Time) bool {
-	return e.n == 1 && (!t.p.Lifetime || (!t.confirmed && now.Before(e.at.Add(epWindow))))
+	return e.n == 1 && !e.late && (!t.p.Lifetime || (!t.confirmed && now.Before(e.at.Add(epWindow))))
 }
 
 // stallQuiet — какой срок тишины нужен обслуженному эпизоду сейчас (0 — никакой).
@@ -475,6 +530,7 @@ func (t *episodeTracker) Down(b []byte, now time.Time) {
 	prev := t.down
 	t.down += int64(len(b))
 	t.lastDown = now
+	t.scorePend(now, false)
 	wake := false
 	if !t.confirmed && t.p.ConfirmNeed > 0 && t.down >= t.p.ConfirmNeed {
 		t.confirmed, t.confirmPend = true, true
@@ -488,6 +544,10 @@ func (t *episodeTracker) Down(b []byte, now time.Time) {
 			}
 			if respStarted(t.p.Strict, t.down-e.downAt, int(t.rec.big-e.bigAt), !t.rec.broken) {
 				e.served, e.servedAt = true, now
+				if e.shadowed && !e.scored { // «убил бы», а данные пришли — тень ошиблась
+					e.scored = true
+					t.shadowWrong++
+				}
 				if e.n == 1 {
 					t.firstServed = true
 				}
@@ -518,7 +578,7 @@ func (t *episodeTracker) pushServed(e *episode) {
 		return
 	}
 	ttfb := e.servedAt.Sub(e.at)
-	t.servedQ[t.nServed] = verdict{Kind: vServed, Pos: e.n, Up: e.up, Resp: t.down - e.downAt,
+	t.servedQ[t.nServed] = verdict{Kind: vServed, Pos: e.n, Late: e.later(), Ambig: t.pendActive, Up: e.up, Resp: t.down - e.downAt,
 		Recs: t.rec.recs - e.recsAt, Since: ttfb, TTFB: ttfb}
 	t.nServed++
 }
@@ -568,6 +628,13 @@ func (t *episodeTracker) SetBase(v tcpView) {
 }
 
 // WantTCP — нужен ли Check снимок TCP (эпизод без ответа).
+// Pending — есть неотвеченный судимый эпизод (для защиты от подпора).
+func (t *episodeTracker) Pending() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.open && !t.cur.served && !t.cur.judged && !t.killed && !t.done && !t.isUpload(&t.cur)
+}
+
 func (t *episodeTracker) WantTCP() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -656,7 +723,11 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 	if e.n == 1 {
 		reqUp = t.up // прежний журнал: всего вверх после ClientHello
 	}
-	base := verdict{Pos: e.n, Up: e.up, Resp: resp, Recs: recs, Since: since}
+	base := verdict{Pos: e.n, Late: e.later(), Up: e.up, Resp: resp, Recs: recs, Since: since}
+	t.scorePend(now, false)
+	if t.pendActive {
+		soon(t.pendUntil)
+	}
 	if !t.isUpload(e) {
 		quiet := now.Sub(t.lastDown)
 		if e.served {
@@ -686,7 +757,9 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 		} else {
 			// D1: после запроса подтверждение не сдвинулось, был повтор, данные
 			// не подтверждены — дольше RTO + 50 мс.
-			if !e.judged && !e.noD1 && e.haveBase {
+			// Для поздних D1 нет: после простоя радио (DRX/RRC) пробный повтор и
+			// задержка подтверждения — норма; поздние судит D2 по d2Later.
+			if !e.judged && !e.noD1 && e.haveBase && !e.later() {
 				switch {
 				case !e.base.OK:
 					e.noD1 = true
@@ -700,7 +773,7 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 					if tcp.OK && tcp.Unacked > 0 && tcp.TotalRetrans > e.base.TotalRetrans && since >= thr {
 						v := base
 						v.Kind, v.Act = vD1, actKill
-						if e.n > 1 {
+						if e.later() {
 							v.Act = modeAct(t.p.Episodes)
 						}
 						v.Detail = fmt.Sprintf("запрос %s не подтверждён, повторов +%d, rto %d мс, через %d мс", flowSize(reqUp),
@@ -719,7 +792,7 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 			// D2: срок вышел без ответа (с заголовками — метка D2-заголовки).
 			if !e.judged {
 				d2 := t.p.D2First
-				if e.n > 1 {
+				if e.later() {
 					d2 = t.p.D2Later
 				}
 				if dl := e.at.Add(d2); !now.Before(dl) {
@@ -728,7 +801,7 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 					if resp > 0 {
 						v.Kind = vD2Hdr
 					}
-					if e.n > 1 {
+					if e.later() {
 						v.Act = modeAct(t.p.Episodes)
 						if resp > 0 {
 							v.Act = actNone // поздние короткие ответы бывают законны (SABR) — только журнал
@@ -782,6 +855,9 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 		*bestFlag = true
 		if best.Act == actShadow {
 			t.shadows++
+			if bestFlag == &e.judged {
+				e.shadowed, e.shadowAt = true, now
+			}
 		}
 	}
 	if !t.p.Lifetime {
@@ -796,6 +872,27 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 	return best, next
 }
 
+// scoreShadow — эпизод с тенью D1/D2 закончился (заменён следующим или конец
+// соединения) без данных: тень была права. Под t.mu.
+func (t *episodeTracker) scoreShadow(e *episode, serverClosed bool, now time.Time) {
+	if e.shadowed && !e.scored && !e.served {
+		e.scored = true
+		// Закрыло само приложение вскоре после тени (ушёл, перемотал) — не знаем.
+		if serverClosed || !now.Before(e.shadowAt.Add(shadowScoreWindow)) {
+			t.shadowRight++
+		}
+	}
+}
+
+// TakeShadow — точность тени D1/D2 с прошлого вызова: верных и ошибочных «убил бы».
+func (t *episodeTracker) TakeShadow() (right, wrong int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	right, wrong = t.shadowRight, t.shadowWrong
+	t.shadowRight, t.shadowWrong = 0, 0
+	return
+}
+
 // End — итог соединения (вместо afterBypass): сервер оборвал (serverRST) или
 // закрыл первым (serverFIN) соединение после запроса раньше, чем отдал
 // ConfirmNeed. Смерти нет: без запроса, позже epWindow от первого запроса,
@@ -807,6 +904,9 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 func (t *episodeTracker) End(serverRST, serverFIN bool, now time.Time) verdict {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.scoreShadow(&t.cur, serverRST || serverFIN, now)
+	t.scorePend(now, serverRST || serverFIN || !now.Before(t.pendUntil))
+	t.pendActive = false
 	if t.killed || t.n == 0 || !(serverRST || serverFIN) {
 		t.done = true
 		return verdict{}
@@ -816,7 +916,11 @@ func (t *episodeTracker) End(serverRST, serverFIN bool, now time.Time) verdict {
 	since := now.Sub(t.firstAt)
 	if since <= epWindow && t.down < t.p.ConfirmNeed {
 		started := t.firstServed || respStarted(t.p.Strict, resp, int(t.rec.big-t.firstBigAt), !t.rec.broken)
-		v := verdict{Act: actKill, Pos: 1, Up: t.up, Resp: resp, Since: since,
+		act := actKill
+		if t.firstLate {
+			act = modeAct(t.p.Episodes)
+		}
+		v := verdict{Act: act, Pos: 1, Late: t.firstLate, Up: t.up, Resp: resp, Since: since,
 			Detail: fmt.Sprintf("(после запроса %s): запрос %s, ответ %s", since.Round(100*time.Millisecond),
 				flowSize(t.up), flowSize(t.down))}
 		switch {

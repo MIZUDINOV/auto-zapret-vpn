@@ -487,8 +487,12 @@ func describeAttempts(as []bypass.Attempt) string {
 const (
 	// watchIdleMax — сколько сторож ждёт первый запрос по открытому заранее
 	// соединению; deathsToDemote — смертей D1/D2 подряд до откладывания стратегии.
-	watchIdleMax   = 2 * time.Minute
-	deathsToDemote = 2
+	watchIdleMax = 2 * time.Minute
+	// backpressureMax — приложение не забирает данные дольше — вердикт откладывается
+	// на backpressureDelay (молчание сети не доказано).
+	backpressureMax   = 200 * time.Millisecond
+	backpressureDelay = 250 * time.Millisecond
+	deathsToDemote    = 2
 	// watchTick, d2Max/d2Min, respStartedMin, respBigVideo — в watchrules.go.
 	// nodeBadTTL — сколько не начинать со стратегии, не прошедшей на узле
 	// (подсети): ТСПУ, по отчётам, помнит неудачи по адресу ~10 минут, и каждая
@@ -515,6 +519,7 @@ type bypassWatch struct {
 	id        string
 	dst       netip.AddrPort
 	remote    net.Conn
+	flow      *relay.Flow // DownWriteAt — подпор приложения
 	sock      desync.Sock // для TCP_INFO; создаётся один раз, только в горутине сторожа
 	tr        *episodeTracker
 	strict    bool // узел видео (rr*---sn-*): служебные записи — не ответ
@@ -525,17 +530,18 @@ type bypassWatch struct {
 	ttfbMs    atomic.Int64 // от запроса до начала ответа; -1 — не было
 }
 
-func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, remote net.Conn, host string, wm policy.Watch) *bypassWatch {
+func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, remote net.Conn, flow *relay.Flow, host string, wm policy.Watch) *bypassWatch {
 	strict := key.Group == "video" && isVideoNode(host)
-	episodes, _ := ParseMode(wm.Episodes, ModeOff)
+	// Этап 1: поздние запросы узлов видео по умолчанию судятся в тени (observe).
+	episodes, _ := ParseMode(wm.Episodes, ModeObserve)
 	headers, _ := ParseMode(wm.HeadersKill, ModeOff)
 	late, _ := ParseMode(wm.LateStall, ModeOff)
 	lifetime := strict && episodes != ModeOff
 	if !strict { // быстрые правила — только для узлов видео (план, раздел 1.1)
 		headers, late = ModeOff, ModeOff
 	}
-	w := &bypassWatch{key: key, id: id, dst: dst, remote: remote, strict: strict, lifetime: lifetime,
-		tr: newEpisodeTracker(epParams{Lifetime: lifetime, Strict: strict, D2First: t.d2For(key, strict),
+	w := &bypassWatch{key: key, id: id, dst: dst, remote: remote, flow: flow, strict: strict, lifetime: lifetime,
+		tr: newEpisodeTracker(epParams{Lifetime: lifetime, Strict: strict, D2First: t.d2For(key, strict), D2Later: t.d2LaterFor(key),
 			Episodes: episodes, HeadersKill: headers, LateStall: late, ConfirmNeed: t.confirmNeed(key)}, time.Now())}
 	w.ttfbMs.Store(-1)
 	return w
@@ -592,12 +598,18 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 	served := func() {
 		for _, v := range tr.TakeServed() {
 			st.EpServed.Add(1)
-			if v.Pos == 1 {
+			switch {
+			case v.Pos == 1 && !v.Late:
 				w.ttfbMs.Store(v.TTFB.Milliseconds())
 				t.noteTTFB(w.key, v.TTFB)
 				t.clearDeaths(w.key.Net, w.dst, w.id) // узел отвечает — счёт смертей заново
+			case !v.Ambig: // ответ мог быть на прежний запрос с тенью — не замер
+				t.noteLaterTTFB(w.key, v.TTFB)
 			}
 		}
+		right, wrong := tr.TakeShadow()
+		st.EpShadowRight.Add(int64(right))
+		st.EpShadowWrong.Add(int64(wrong))
 	}
 	// Без Lifetime — как прежний сторож: первый запрос ждём не дольше watchIdleMax.
 	// С Lifetime ждать бесплатно (без таймера) — заранее открытые соединения тоже судятся.
@@ -608,10 +620,11 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 	}
 	defer timer.Stop()
 	d2 := t.d2For(w.key, w.strict)
+	inBP := false // идёт подпор приложения
 	for {
 		select {
 		case <-done:
-			served()
+			served() // точность тени по эпизодам, закрытым итогом, — в afterBypass
 			if tr.TakeConfirm() {
 				confirm()
 			}
@@ -632,8 +645,27 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 		}
 		if tr.NeedBase() {
 			d2 = t.d2For(w.key, w.strict) // срок — на момент запроса, как прежде
-			tr.SetD2(d2, 0)
+			tr.SetD2(d2, t.d2LaterFor(w.key))
 			tr.SetBase(w.tcpView())
+		}
+		// Подпор: есть неотвеченный запрос, а приложение не забирает данные дольше
+		// backpressureMax — молчание сети не доказано (relay не читает сервер, пока
+		// пишет приложению). Вердикт откладываем (Check не вызываем: его вердикт
+		// окончателен) и после подпора даём ещё backpressureDelay.
+		if tr.Pending() {
+			if wb := w.flow.DownWriteAt.Load(); wb != 0 && now.Sub(time.Unix(0, wb)) > backpressureMax {
+				if !inBP {
+					inBP = true
+					st.WatchBackpressure.Add(1)
+				}
+				rearm(timer, now.Add(backpressureDelay), now)
+				continue
+			}
+			if inBP {
+				inBP = false
+				rearm(timer, now.Add(backpressureDelay), now)
+				continue
+			}
 		}
 		var tcp tcpView
 		if tr.WantTCP() {
@@ -655,13 +687,16 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 		}
 		switch v.Act {
 		case actKill:
-			if v.Pos == 1 && (v.Kind == vD2None || v.Kind == vD2Hdr) && v.Since >= d2-watchTick {
+			switch {
+			case v.Late:
+				st.EpLaterKills.Add(1)
+				// Срок поздних может только сокращаться по настоящим ответам —
+				// цензурированный замер «не меньше», чтобы он мог расти.
+				t.noteLaterTTFB(w.key, v.Since*5/4)
+			case v.Pos == 1 && (v.Kind == vD2None || v.Kind == vD2Hdr) && v.Since >= d2-watchTick:
 				// Срок вышел без ответа: замер TTFB «не меньше» — чтобы срок D2 мог
 				// расти. Быстрый обрыв по заголовкам (раньше срока) — не замер.
 				t.noteTTFBCensored(w.key, v.Since*3/2)
-			}
-			if v.Pos > 1 {
-				st.EpLaterKills.Add(1)
 			}
 			kill(deathOf(v.Kind), v.Detail)
 			return
@@ -735,13 +770,17 @@ func (t *Tunnel) confirmNeed(k bypass.Key) int64 {
 // или закрыл его после запроса приложения раньше, чем отдал порог
 // подтверждения, — смерть после рукопожатия.
 func (t *Tunnel) afterBypass(w *bypassWatch, res relay.Result, sess *session, took time.Duration) {
+	// End — всегда: он же дозасчитывает точность тени по последним запросам.
+	v := w.tr.End(res.ErrSide == relay.SideServer, res.Err == nil && res.FirstEOF == relay.SideServer, time.Now())
+	right, wrong := w.tr.TakeShadow()
+	t.cfg.Stats.EpShadowRight.Add(int64(right))
+	t.cfg.Stats.EpShadowWrong.Add(int64(wrong))
 	// С Lifetime подтверждение не мешает итогу: «сервер молча оборвал» поздний
 	// неотвеченный запрос — событие для здоровья узла (этап 2); End сам
 	// проверяет порог подтверждения для запроса №1.
 	if (w.confirmed.Load() && !w.lifetime) || w.stalled.Load() || sess.reset.Load() != nil {
 		return
 	}
-	v := w.tr.End(res.ErrSide == relay.SideServer, res.Err == nil && res.FirstEOF == relay.SideServer, time.Now())
 	if v.Act != actKill || w.judged.Swap(true) {
 		return
 	}
@@ -776,6 +815,18 @@ func (t *Tunnel) bypassDead(w *bypassWatch, kind deathKind, detail string) {
 	}
 	logx.Every("bypass-dead "+w.key.Service+"·"+w.key.Group+" "+w.dst.Addr().String(), 10*time.Second, logx.Info,
 		"обход [%s] %s: смерть после рукопожатия — %s: %s (%s)", w.key, w.dst, kind, detail, note)
+}
+
+// noteLaterTTFB / d2LaterFor — замеры и срок D2 поздних запросов (№≥2) сети и
+// группы: только настоящие ответы (без цензурированных), p99 × 1,5.
+func (t *Tunnel) noteLaterTTFB(k bypass.Key, d time.Duration) {
+	t.noteTTFB(bypass.Key{Net: k.Net, Group: k.Group + "|later"}, d)
+}
+
+func (t *Tunnel) d2LaterFor(k bypass.Key) time.Duration {
+	t.hopsMu.Lock()
+	defer t.hopsMu.Unlock()
+	return d2LaterFrom(t.ttfb[k.Net+"|"+k.Group+"|later"])
 }
 
 // noteTTFBCensored — ответа не дождались за d: «TTFB не меньше d». Пишется

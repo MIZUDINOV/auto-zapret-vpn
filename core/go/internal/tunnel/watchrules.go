@@ -41,6 +41,7 @@ type ttfbRing struct {
 	v    [64]time.Duration
 	n, i int
 	p    time.Duration // p95 по v[:n]
+	p99  time.Duration // p99 по v[:n] (срок поздних запросов)
 }
 
 func (r *ttfbRing) add(d time.Duration) {
@@ -48,15 +49,19 @@ func (r *ttfbRing) add(d time.Duration) {
 	r.i = (r.i + 1) % len(r.v)
 	r.n = min(r.n+1, len(r.v))
 	r.p = r.calcP95()
+	r.p99 = r.calcQ(99)
 }
 
 // calcP95 — сортировкой копии на стеке, без аллокаций.
-func (r *ttfbRing) calcP95() time.Duration {
+func (r *ttfbRing) calcP95() time.Duration { return r.calcQ(95) }
+
+// calcQ — q-й процентиль по v[:n] (сортировка копии на стеке, без выделений).
+func (r *ttfbRing) calcQ(q int) time.Duration {
 	var buf [len(r.v)]time.Duration
 	s := buf[:r.n]
 	copy(s, r.v[:r.n])
 	slices.Sort(s)
-	return s[min(len(s)-1, len(s)*95/100)]
+	return s[min(len(s)-1, len(s)*q/100)]
 }
 
 func (r *ttfbRing) p95() time.Duration { return r.p }
@@ -68,4 +73,22 @@ func d2From(r *ttfbRing, floor time.Duration) time.Duration {
 		return d2Max
 	}
 	return min(max(r.p95()*5/4+2*watchTick, floor), d2Max)
+}
+
+const (
+	// d2LaterMin — срок D2 для поздних запросов (№≥2) не короче: по журналу Tele2
+	// поздние ответы приходили не позже 974 мс, ответа позже 2 с не было ни разу.
+	// Не ниже порога первого запроса видео: холодный кэш GGC отвечает и за 1,3 с
+	// (перемотка на незагруженное место по старому соединению — тот же случай).
+	d2LaterMin = d2MinVideo
+)
+
+// d2LaterFrom — срок D2 поздних запросов по замерам их TTFB (только настоящие
+// ответы, без цензурированных): p99 × 1,5 в пределах [d2LaterMin, d2Max];
+// мало замеров — d2Max.
+func d2LaterFrom(r *ttfbRing) time.Duration {
+	if r == nil || r.n < d2Samples {
+		return d2Max
+	}
+	return min(max(r.p99*3/2, d2LaterMin), d2Max)
 }

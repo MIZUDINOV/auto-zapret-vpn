@@ -689,7 +689,7 @@ func TestEpisodeLifetimeObserve(t *testing.T) {
 	p.Lifetime = true // Episodes: observe
 	h := newEpHarness(p, tcpHealthy(epAt(300)))
 	h.up(4100, epAt(300))
-	h.down(recs(16000), epAt(500))
+	h.down(recs(16000, 16000, 16000, 16000, 16000), epAt(500)) // ответ и подтверждение: окно №1 закрыто
 	h.up(3500, epAt(5000))
 	h.advance(epAt(9000))
 	if len(h.verdicts) != 1 || h.verdicts[0].v.Act != actShadow || h.verdicts[0].v.Kind != vD2None || h.stopped {
@@ -724,20 +724,54 @@ func TestEpisodeLifetimeObserve(t *testing.T) {
 }
 
 func TestEpisodeLifetimeD1Later(t *testing.T) {
+	// Для поздних D1 нет (простой радио, пробные повторы): судит D2 по d2Later.
 	p := videoParams()
 	p.Lifetime, p.Episodes = true, ModeOn
 	h := newEpHarness(p, tcpHealthy(epAt(300)))
 	h.up(4100, epAt(300))
-	h.down(recs(16000), epAt(500))
+	h.down(recs(16000, 16000, 16000, 16000, 16000), epAt(500))
 	h.tcp = tcpDead(epAt(5250), ms(200))
 	h.up(3500, epAt(5000))
 	h.advance(epAt(9000))
-	if k := h.kills(); len(k) != 1 || k[0].v.Kind != vD1 || k[0].v.Pos != 2 || !k[0].at.Equal(epAt(5300)) {
+	if k := h.kills(); len(k) != 1 || k[0].v.Kind != vD2None || k[0].v.Pos != 2 || !k[0].v.Late ||
+		!k[0].at.Equal(epAt(5000).Add(p.D2Later)) {
 		t.Fatalf("%+v", h.verdicts)
 	}
 	// End после обрыва сторожем — без смерти.
 	if v := h.tr.End(true, false, epAt(9000)); v.Kind != vNone {
 		t.Fatal(v)
+	}
+}
+
+// №1 после подтверждения (сторож прежде уже вышел бы) судится как поздний:
+// в тени — без обрыва.
+func TestEpisodeLateFirstAfterConfirm(t *testing.T) {
+	p := videoParams()
+	p.Lifetime = true // Episodes: observe
+	h := newEpHarness(p, tcpHealthy(epAt(0)))
+	handshake(h)
+	h.up(500, epAt(100))
+	h.down(recs(16000, 16000, 16000, 16000, 16000), epAt(200)) // подтверждение без судимого запроса
+	h.up(4100, epAt(5000))
+	h.advance(epAt(9000))
+	if len(h.kills()) != 0 || len(h.verdicts) != 1 || h.verdicts[0].v.Act != actShadow || !h.verdicts[0].v.Late {
+		t.Fatalf("%+v", h.verdicts)
+	}
+}
+
+// Окно №1 (до подтверждения, 20 с): второй запрос не открывается — прежний D3
+// по заморозке посреди записи срабатывает как раньше.
+func TestEpisodeLifetimeKeepsLegacyD3(t *testing.T) {
+	p := videoParams()
+	p.Lifetime = true
+	h := newEpHarness(p, tcpHealthy(epAt(300)))
+	handshake(h)
+	h.up(4100, epAt(300))
+	h.down(tlsRec(16000)[:9000], epAt(500))
+	h.up(3500, epAt(700))
+	h.advance(epAt(5000))
+	if k := h.kills(); len(k) != 1 || k[0].v.Kind != vD3 || !k[0].at.Equal(epAt(1000)) {
+		t.Fatalf("%+v", h.verdicts)
 	}
 }
 
@@ -1333,5 +1367,59 @@ func TestEpisodeHeadersSplitChunk(t *testing.T) {
 	if len(h.verdicts) != 2 || h.verdicts[0].v.Kind != vD2Hdr || h.verdicts[0].v.Act != actShadow ||
 		!h.verdicts[0].at.Before(epAt(1800)) || h.verdicts[1].v.Act != actKill {
 		t.Fatalf("тень около 1,7 с, затем RST по сроку: %+v", h.verdicts)
+	}
+}
+
+// Точность тени: «убил бы» поздний запрос, а данные потом пришли — ошибка;
+// следующий запрос заменил неотвеченный — тень права; конец соединения без
+// данных — права.
+func TestEpisodeShadowAccuracy(t *testing.T) {
+	p := videoParams()
+	p.Lifetime = true // Episodes: observe
+	h := newEpHarness(p, tcpHealthy(epAt(300)))
+	h.up(4100, epAt(300))
+	h.down(recs(16000, 16000, 16000, 16000, 16000), epAt(500))
+	// №2: тень в 1,2 с, данные потом пришли — ошибка.
+	h.up(3500, epAt(5000))
+	h.advance(epAt(7000))
+	h.down(recs(16000), epAt(7100))
+	if r, w := h.tr.TakeShadow(); r != 0 || w != 1 {
+		t.Fatalf("ошибка тени: right %d wrong %d", r, w)
+	}
+	// №3: тень, затем новый запрос №4 без данных на №3 — права.
+	h.up(3500, epAt(10000))
+	h.advance(epAt(12000))
+	h.up(3500, epAt(12500))
+	if r, w := h.tr.TakeShadow(); r != 0 || w != 0 {
+		t.Fatalf("заменённый с тенью ждёт ответа до 5 с: right %d wrong %d", r, w)
+	}
+	h.advance(epAt(17000)) // 5 с после тени №3 без данных — права
+	if r, w := h.tr.TakeShadow(); r != 1 || w != 0 {
+		t.Fatalf("тень права (заменён, ответа нет): right %d wrong %d", r, w)
+	}
+	// №4: тень, конец соединения без данных спустя 5 с — права.
+	h.tr.End(false, false, epAt(19000))
+	if r, w := h.tr.TakeShadow(); r != 1 || w != 0 {
+		t.Fatalf("тень права (конец): right %d wrong %d", r, w)
+	}
+}
+
+func TestD2LaterFrom(t *testing.T) {
+	if d := d2LaterFrom(nil); d != d2Max {
+		t.Fatal(d)
+	}
+	r := &ttfbRing{}
+	for i := 0; i < 20; i++ {
+		r.add(ms(600 + 30*i)) // до 1170 мс
+	}
+	if d := d2LaterFrom(r); d != ms(1170)*3/2 {
+		t.Fatalf("p99 1170 × 1,5 = 1755 мс, а не %v", d)
+	}
+	r = &ttfbRing{}
+	for i := 0; i < 20; i++ {
+		r.add(ms(200))
+	}
+	if d := d2LaterFrom(r); d != d2LaterMin {
+		t.Fatalf("не короче %v: %v", d2LaterMin, d)
 	}
 }

@@ -326,7 +326,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	relayDone := make(chan struct{})
 	var watch *bypassWatch
 	if winner != "" {
-		watch = t.newBypassWatch(bypassKey, winner, dst, remote, first.Host, pol.Watch())
+		watch = t.newBypassWatch(bypassKey, winner, dst, remote, &sess.flow, first.Host, pol.Watch())
 		go t.watchBypass(watch, relayDone, sess)
 	}
 	// Хронология потока — для сервисов с обходом (диагностика старта видео).
