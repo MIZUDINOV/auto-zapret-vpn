@@ -326,8 +326,13 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	relayDone := make(chan struct{})
 	var watch *bypassWatch
 	if winner != "" {
-		watch = &bypassWatch{key: bypassKey, id: winner, dst: dst, upBase: sess.flow.Up.Load()}
+		watch = &bypassWatch{key: bypassKey, id: winner, dst: dst, upBase: sess.flow.Up.Load(), remote: remote}
+		watch.ttfbMs.Store(-1)
 		go t.watchBypass(watch, &sess.flow, relayDone, sess)
+	}
+	var observeDown func([]byte)
+	if watch != nil {
+		observeDown = watch.tls.Feed
 	}
 	res := relay.TCP(client, remote, relay.Opts{
 		Flow:          &sess.flow,
@@ -336,9 +341,15 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		HalfCloseIdle: halfCloseIdle,
 		PrefixUp:      first.Raw,
 		PrefixDown:    serverFirst,
+		ObserveDown:   observeDown,
 	})
 	st.TCPActive.Add(-1)
 	close(relayDone)
+	if watch != nil {
+		if ms := watch.ttfbMs.Load(); ms >= 0 {
+			bypassInfo += fmt.Sprintf(", ttfb %d мс", ms)
+		}
+	}
 	if watch != nil {
 		t.afterBypass(watch, res, sess, time.Since(start))
 	}

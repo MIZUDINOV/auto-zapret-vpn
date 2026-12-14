@@ -100,6 +100,7 @@ type Tunnel struct {
 	hopsCache    map[string]*hopEntry     // «сеть|подсеть» → число хопов (TTL подделки)
 	nodeBad      map[string]time.Time     // «сеть|подсеть|стратегия» → до какого времени не начинать с неё
 	nodeGood     map[string]nodeGoodEntry // «сеть|подсеть» → стратегия, давшая там данные
+	lastDeath    map[string]time.Time     // «сеть|подсеть» → последняя смерть соединения (диагностика)
 
 	ownerSem chan struct{} // ограничение одновременных запросов «чьё соединение»
 
@@ -146,7 +147,7 @@ func Start(cfg Config) (*Tunnel, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, ownerSem: make(chan struct{}, ownerSlots)}
+	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ownerSem: make(chan struct{}, ownerSlots)}
 
 	tcpFwd := tcp.NewForwarder(s, 0, tcpMaxInFlight, t.handleTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)

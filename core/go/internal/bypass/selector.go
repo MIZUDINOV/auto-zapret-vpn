@@ -31,7 +31,10 @@ const (
 	// failsToDrop и больше, чем успехов: YouTube открывает много соединений
 	// сразу, и две случайные неудачи за минуту набираются у рабочей стратегии
 	// (Tele2, 2026-12-13: подтверждённая снималась каждые несколько секунд).
-	failsToDrop = 4
+	// Неудачи рукопожатия (и каждая третья заморозка посреди записи): после
+	// failsToDrop подряд без успеха между ними рабочая снимается. Смерти «ответа
+	// нет совсем» сюда не идут — это свойство узла (учёт по узлу в туннеле).
+	failsToDrop = 3
 	failWindow  = 10 * time.Minute
 	// recentOK — стратегия, прошедшая в этой сети за это время, пробуется
 	// раньше непроверенных.
@@ -63,11 +66,21 @@ func (e *entry) alive() bool {
 	if len(e.oks) == 0 {
 		return false
 	}
+	// Неудачи после последнего успеха — на разных адресах (один забаненный
+	// узел не должен снимать рабочую стратегию).
 	after := 0
+	seen := map[string]bool{}
 	for _, f := range e.fails {
-		if !f.at.Before(e.lastOK) {
-			after++
+		if f.at.Before(e.lastOK) {
+			continue
 		}
+		if f.where != "" {
+			if seen[f.where] {
+				continue
+			}
+			seen[f.where] = true
+		}
+		after++
 	}
 	return after < failsToDrop
 }
@@ -89,6 +102,7 @@ type entry struct {
 	oks       []time.Time           // недавние успехи known (подтверждения данными)
 	lastOK    time.Time             // последний успех known
 	hist      map[string]*stratHist // стратегия → недавние успехи и неудачи в этой сети
+	stalls    map[string]int        // стратегия → заморозок посреди записи (каждая третья — неудача)
 	demoted   map[string]time.Time  // стратегия → до какого времени понижена
 	rr        int                   // сдвиг перебора: параллельные соединения пробуют разное
 }
@@ -204,6 +218,16 @@ func (s *Selector) ReportAt(k Key, id string, o Outcome, where string) {
 			e.known, e.since = id, now
 		}
 	case o.Failure():
+		if o == FailStall {
+			// Заморозка посреди записи весит треть неудачи рукопожатия.
+			if e.stalls == nil {
+				e.stalls = map[string]int{}
+			}
+			e.stalls[id]++
+			if e.stalls[id]%3 != 0 {
+				return
+			}
+		}
 		e.histOf(id).fails = append(e.histOf(id).fails, now)
 		pause := demoteFail
 		if o == FailAlert {
@@ -257,6 +281,7 @@ func (s *Selector) Confirm(k Key, id string) {
 	e := s.get(k)
 	now := s.now()
 	e.histOf(id).oks = append(e.histOf(id).oks, now)
+	delete(e.stalls, id) // данные пошли — счёт заморозок заново
 	outOfWindow := func(t time.Time) bool { return now.Sub(t) > failWindow }
 	if e.known == id && e.confirmed {
 		e.oks = append(slices.DeleteFunc(e.oks, outOfWindow), now)

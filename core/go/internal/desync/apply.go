@@ -15,8 +15,12 @@ type TCPInfo struct {
 	TotalRetrans uint32
 	BytesAcked   uint64 // подтверждено байт за всё время (включая SYN: у нового сокета 1)
 	NotSent      uint32 // байт в очереди, ещё не отправленных в сеть
-	HasAcked     bool   // ядро сообщает bytes_acked
-	HasNotSent   bool   // ядро сообщает notsent_bytes
+	Sacked       uint32 // сегментов подтверждено SACK (пришли не по порядку)
+	Lost         uint32 // сегментов считается потерянными
+	RTO          time.Duration
+	SndMSS       uint32
+	HasAcked     bool // ядро сообщает bytes_acked
+	HasNotSent   bool // ядро сообщает notsent_bytes
 }
 
 // Sock — исходящий сокет для отправки частей.

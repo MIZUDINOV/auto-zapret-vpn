@@ -417,13 +417,17 @@ func TestGroupStrategies(t *testing.T) {
 	}
 	video := e.Classify(Input{SNI: "rr1---sn-abc.googlevideo.com"})
 	api := e.Classify(Input{SNI: "youtubei.googleapis.com"})
+	ig := e.Classify(Input{SNI: "instagram.com"}) // группа без своего списка
 	if v := e.Strategies(video); len(v) == 0 || v[0] != "tlsrec(sld+3)+fake(-1,tpl)" {
 		t.Fatalf("video: %v", v)
 	}
-	if a := e.Strategies(api); a[0] != Default().Bypass.Strategies[0] {
+	if a := e.Strategies(api); len(a) != 3 || a[0] != "longsplit" {
 		t.Fatalf("api: %v", a)
 	}
-	if !e.OwnStrategies(video) || e.OwnStrategies(api) || e.OwnStrategies(Label{}) {
+	if g := e.Strategies(ig); g[0] != Default().Bypass.Strategies[0] {
+		t.Fatalf("instagram: %v", g)
+	}
+	if !e.OwnStrategies(video) || !e.OwnStrategies(api) || e.OwnStrategies(ig) || e.OwnStrategies(Label{}) {
 		t.Fatal("OwnStrategies")
 	}
 	c, _, err := Load([]byte(`{"bypass":{"strategies":["split(1)"]}}`), false, true)

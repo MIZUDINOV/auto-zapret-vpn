@@ -44,6 +44,9 @@ const (
 	// (DPI режет поток после рукопожатия): ответ не пришёл или сервер оборвал
 	// соединение раньше, чем отдал первые КБ.
 	FailDead Outcome = "dead"
+	// FailStall — после рукопожатия ответ встал посреди TLS-записи (D3): может
+	// зависеть от стратегии; в подборе весит треть обычной неудачи.
+	FailStall Outcome = "stall"
 	// OutOfBudget — ответа не дождались, потому что кончился бюджет соединения:
 	// про стратегию это ничего не говорит.
 	OutOfBudget   Outcome = "budget"
@@ -54,7 +57,7 @@ const (
 // Failure: исход считается неудачей стратегии (понижает её).
 func (o Outcome) Failure() bool {
 	switch o {
-	case FailUnacked, FailTimeout, FailRST, FailAlert, FailBadHello, FailLocalWait, FailFakeLeak, SuspectBan, FailDead:
+	case FailUnacked, FailTimeout, FailRST, FailAlert, FailBadHello, FailLocalWait, FailFakeLeak, SuspectBan, FailDead, FailStall:
 		return true
 	}
 	return false
@@ -89,6 +92,8 @@ func (o Outcome) Text() string {
 		return "подделка дошла до сервера"
 	case FailDead:
 		return "после рукопожатия данных нет"
+	case FailStall:
+		return "после рукопожатия ответ встал посреди записи"
 	case OutOfBudget:
 		return "не хватило времени"
 	case Aborted:
@@ -106,7 +111,10 @@ type Attempt struct {
 	Plan     string        // длины частей
 	RTT      time.Duration
 	Acked    string // «подтверждено X/Y Б» при unacked
-	Err      error
+	// Diag — состояние TCP на вердикте (для подбора сроков): подтверждено,
+	// повторов от отправки, SACK, неподтверждённых сегментов, RTO.
+	Diag string
+	Err  error
 }
 
 // Params — что нужно для установки соединения с обходом.
@@ -145,6 +153,13 @@ func ackWait(rtt time.Duration) time.Duration {
 func respWait(rtt time.Duration) time.Duration {
 	return max(clamp(3*rtt+300*time.Millisecond, 400*time.Millisecond, 1200*time.Millisecond), 2*rtt+400*time.Millisecond)
 }
+
+// Вердикт B′: опрос TCP_INFO и запас к srtt после повтора намеренно
+// потерянной части.
+const (
+	retransPoll  = 20 * time.Millisecond
+	retransGrace = 100 * time.Millisecond
+)
 
 // minAttempt — меньше этого остатка бюджета новую попытку не начинаем.
 const minAttempt = 300 * time.Millisecond
@@ -297,11 +312,52 @@ func try(ctx context.Context, c net.Conn, newSock func(net.Conn) (desync.Sock, e
 	defer ackTimer.Stop()
 	var r readRes
 	var lastGot uint64
+	// B′ (по мотивам счётчика повторов zapret2): у плана с намеренно
+	// потерянной частью ядро повторяет её (настоящий ClientHello). Если после
+	// повтора подтверждение не сдвинулось за srtt + 100 мс — повтор съел DPI,
+	// ждать ответа дальше бессмысленно (~0,4–0,7 с вместо 1–1,4 с).
+	var poll <-chan time.Time
+	if plan.Lost() > 0 && info0.HasAcked {
+		pt := time.NewTicker(retransPoll)
+		defer pt.Stop()
+		poll = pt.C
+	}
+	lastRetrans := info0.TotalRetrans
+	var retransAt time.Time
+	var ackedAtRetrans uint64
 wait:
 	for {
 		select {
 		case r = <-done:
 			break wait
+		case <-poll:
+			now := time.Now()
+			info, err := sock.Info()
+			if err != nil || !info.HasAcked {
+				poll = nil
+				continue
+			}
+			sent := uint64(len(plan.Data) + len(plan.OOB))
+			got := info.BytesAcked - info0.BytesAcked
+			switch {
+			case got >= sent:
+				poll = nil // всё подтверждено — ждём ответа
+			case info.TotalRetrans > lastRetrans:
+				lastRetrans, retransAt, ackedAtRetrans = info.TotalRetrans, now, got
+			case !retransAt.IsZero() && got > ackedAtRetrans:
+				ackedAtRetrans = got // восстановление идёт (дыра больше MSS) — ждём
+			// Первый повтор — обычно «пробный» (TLP) последнего сегмента, а не
+			// дыры с настоящим ClientHello; дыру ядро повторяет по RTO (SACK от
+			// сервера не приходит: Tele2, 2026-12-13 — у удачных попыток два
+			// повтора, sack 0). Поэтому судим только после повтора по RTO.
+			case !retransAt.IsZero() && info.TotalRetrans-info0.TotalRetrans >= 2 &&
+				now.Sub(retransAt) >= max(info.RTT+retransGrace, info.RTO*2/3) && now.Sub(start) >= info.RTO+info.RTT+retransGrace:
+				unacked = true
+				a.Acked = fmt.Sprintf("повтор не подтверждён за %d мс: подтверждено %d/%d Б", now.Sub(retransAt).Milliseconds(), got, sent)
+				c.SetReadDeadline(time.Now())
+				r = <-done
+				break wait
+			}
 		case <-ctx.Done():
 			c.SetReadDeadline(time.Now())
 			r = <-done
@@ -337,6 +393,11 @@ wait:
 	}
 	c.SetReadDeadline(time.Time{})
 	a.Elapsed = time.Since(start)
+	if info, err := sock.Info(); err == nil && info.HasAcked && info0.HasAcked {
+		a.Diag = fmt.Sprintf("tcp: подтв. %d/%d, повторов +%d, sack %d, неподтв. %d, rto %d мс",
+			info.BytesAcked-info0.BytesAcked, len(plan.Data)+len(plan.OOB), info.TotalRetrans-info0.TotalRetrans,
+			info.Sacked, info.Unacked, info.RTO.Milliseconds())
+	}
 
 	sh, perr := sniff.ParseServerHello(r.data)
 	switch {

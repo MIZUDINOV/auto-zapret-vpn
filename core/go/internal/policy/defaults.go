@@ -1,8 +1,18 @@
 package policy
 
+// apiImgStrategies — API и картинки YouTube (Google FE: заморозки нет):
+// короткий список вместо общего из 11 — меньше неудач на пути старта. Первой —
+// дешёвая без подделки (дома подтверждена данными), затем аналог умолчания
+// ByeByeDPI (-o1 -r-5+se), шаблонная подделка — последней.
+var apiImgStrategies = []string{
+	"longsplit",
+	"oob(1)+tlsrec(endhost-5)",
+	"tlsrec(sld+3)+fake(-1,tpl)",
+}
+
 // DefaultsVersion увеличивается при каждом изменении умолчаний: приложение
 // видит, что умолчания обновились, и сливает с ними сохранённые правки.
-const DefaultsVersion = 5
+const DefaultsVersion = 6
 
 // Default — настройки по умолчанию.
 //
@@ -32,11 +42,11 @@ func Default() Config {
 						"youtubei.googleapis.com", "youtube.googleapis.com",
 						"youtubeembeddedplayer.googleapis.com", "jnn-pa.googleapis.com",
 						"youtube-ui.l.google.com", "wide-youtube.l.google.com",
-					}},
+					}, Strategies: apiImgStrategies},
 					{ID: "img", QUIC: QUICReject, Domains: []string{
 						// ggpht.com целиком — это и Google Play; берём только хосты YouTube.
 						"ytimg.com", "yt3.ggpht.com", "yt4.ggpht.com", "ytimg.l.google.com", "yt3.googleusercontent.com",
-					}},
+					}, Strategies: apiImgStrategies},
 				},
 			},
 			{

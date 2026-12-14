@@ -204,6 +204,10 @@ func (s *tcpSock) Info() (TCPInfo, error) {
 		Unacked:      ti.Unacked,
 		Retrans:      ti.Retrans,
 		TotalRetrans: ti.Total_retrans,
+		Sacked:       ti.Sacked,
+		Lost:         ti.Lost,
+		RTO:          time.Duration(ti.Rto) * time.Microsecond,
+		SndMSS:       ti.Snd_mss,
 		HasAcked:     uintptr(l) >= offBytesAcked,
 		HasNotSent:   uintptr(l) >= offNotSent,
 	}

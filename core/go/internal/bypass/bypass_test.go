@@ -232,13 +232,12 @@ func TestSelectorFlow(t *testing.T) {
 	if s2.State(Key{"cell:МТС", "youtube", "video"}) != "подбор" {
 		t.Fatal("key leak across networks")
 	}
-	// После перезапуска успехов в окне нет: четыре неудачи подряд — снимают,
-	// три — нет.
-	for i := 0; i < 3; i++ {
+	// После перезапуска (фора — один успех): три неудачи подряд снимают, две — нет.
+	for i := 0; i < 2; i++ {
 		s2.Report(k, "split(2)", FailTimeout)
 	}
 	if !strings.HasPrefix(s2.State(k), "подтверждена") {
-		t.Fatal("dropped after three failures")
+		t.Fatal("dropped after two failures")
 	}
 	s2.Report(k, "split(2)", FailRST)
 	if s2.State(k) != "подбор" {
@@ -398,10 +397,13 @@ func TestOutOfBudgetNeutral(t *testing.T) {
 // Неудачи на фоне успехов рабочую не снимают; прошедшие недавно идут раньше непроверенных.
 func TestSelectorRatioAndProven(t *testing.T) {
 	s := NewSelector("")
+	// Свои часы: на Windows соседние вызовы time.Now() часто равны.
+	clock := time.Unix(1000, 0)
+	s.now = func() time.Time { clock = clock.Add(time.Second); return clock }
 	cands := strategies(t, "split(1)", "split(2)", "split(3)", "split(4)")
 	k := Key{"wifi:x", "youtube", "video"}
 	s.Confirm(k, "split(3)")
-	// Данные идут вперемешку со смертями (как на видеоузлах) — рабочую не снимаем.
+	// Данные идут вперемешку с неудачами — рабочую не снимаем.
 	for i := 0; i < 6; i++ {
 		s.Confirm(k, "split(3)")
 		s.Report(k, "split(3)", FailTimeout)
@@ -449,8 +451,8 @@ func TestSelectorDeadAndStale(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		s.Confirm(k, "split(1)")
 	}
-	for i := 0; i < 4; i++ {
-		s.Report(k, "split(1)", FailDead)
+	for i := 0; i < 3; i++ {
+		s.Report(k, "split(1)", FailTimeout)
 	}
 	s.Confirm(k, "split(2)")
 	if id, ok := s.Known(k); id != "split(2)" || !ok {
@@ -479,4 +481,57 @@ func TestAllNotApplicableKeepsConn(t *testing.T) {
 		t.Fatalf("fallback on kept conn: %v", err)
 	}
 	res2.Conn.Close()
+}
+
+// Заморозка посреди записи весит треть: две — рабочую не трогают, девять — снимают.
+func TestSelectorStallWeight(t *testing.T) {
+	s := NewSelector("")
+	k := Key{"wifi:x", "youtube", "video"}
+	s.Confirm(k, "split(1)")
+	for i := 0; i < 8; i++ {
+		s.Report(k, "split(1)", FailStall)
+	}
+	if id, ok := s.Known(k); id != "split(1)" || !ok {
+		t.Fatalf("dropped after 8 stalls: %s", id)
+	}
+	s.Report(k, "split(1)", FailStall)
+	if id, _ := s.Known(k); id != "" {
+		t.Fatalf("kept after 9 stalls: %s", id)
+	}
+}
+
+// scriptSock: TCP_INFO по сценарию — подтверждения нет, повторы растут со временем.
+type scriptSock struct {
+	connSock
+	start time.Time
+}
+
+func (s *scriptSock) Info() (desync.TCPInfo, error) {
+	el := time.Since(s.start)
+	var retr uint32
+	switch {
+	case el > 250*time.Millisecond: // повтор по RTO
+		retr = 2
+	case el > 60*time.Millisecond: // пробный повтор (TLP)
+		retr = 1
+	}
+	return desync.TCPInfo{RTT: 20 * time.Millisecond, RTO: 200 * time.Millisecond, TotalRetrans: retr,
+		BytesAcked: 1, HasAcked: true, HasNotSent: true}, nil
+}
+
+// B′: повтор дыры по RTO не подтверждён — отказ раньше срока ответа и не на пробном повторе.
+func TestBPrimeEarlyVerdict(t *testing.T) {
+	f := startFakeDPI(t, func([]byte, net.Conn) { time.Sleep(3 * time.Second) })
+	p := params(t, f, strategies(t, "fake(-1,ttl=3)"))
+	p.NewSock = func(c net.Conn) (desync.Sock, error) { return &scriptSock{connSock{c}, time.Now()}, nil }
+	start := time.Now()
+	res, err := Establish(context.Background(), p)
+	took := time.Since(start)
+	if err == nil || len(res.Attempts) != 1 || res.Attempts[0].Outcome != FailUnacked ||
+		!strings.Contains(res.Attempts[0].Acked, "повтор не подтверждён") {
+		t.Fatalf("err %v attempts %+v", err, res.Attempts)
+	}
+	if took < 300*time.Millisecond || took > 900*time.Millisecond {
+		t.Fatalf("verdict after %v (want after RTO-retransmit, well before response wait)", took)
+	}
 }

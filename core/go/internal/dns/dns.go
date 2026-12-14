@@ -50,6 +50,10 @@ type Forwarder struct {
 
 	dohOnce   sync.Once
 	dohClient *http.Client
+	// refusing: DNS этой сети уже отказывал в именах сервисов — такие имена
+	// сразу спрашиваем через DoH, не тратя время на отказ сети и перехваченный
+	// 1.1.1.1:53 (Tele2: цепочка занимала до ~2 с).
+	refusing atomic.Bool
 }
 
 func NewForwarder(d *dialer.Dialer, st *stats.Counters) *Forwarder {
@@ -80,6 +84,7 @@ func (f *Forwarder) SetUpstreams(list []netip.AddrPort) {
 	cp := append([]netip.AddrPort(nil), list...)
 	f.ups.Store(&cp)
 	f.pref.Store(0)
+	f.refusing.Store(false) // новая сеть — заново узнаём, отказывает ли её DNS
 }
 
 func (f *Forwarder) Upstreams() []netip.AddrPort { return *f.ups.Load() }
@@ -115,6 +120,19 @@ func (f *Forwarder) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 		return nil, ErrNoUpstream
 	}
 	parent := ctx
+	if f.refusing.Load() && f.Protected != nil {
+		if name, ok := queryName(q); ok && f.Protected(name) {
+			dctx, dcancel := context.WithTimeout(ctx, 2*hedgeStep)
+			resp := f.viaDoH(dctx, q)
+			dcancel()
+			if resp != nil {
+				f.st.DNSFallback.Add(1)
+				f.learn(resp)
+				return resp, nil
+			}
+			f.refusing.Store(false) // DoH не ответил — снова обычный путь (и проверка отказа)
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
 
@@ -167,6 +185,7 @@ func (f *Forwarder) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 			f.prefer(r.up)
 			if name, bad := refusal(r.resp); bad && f.Protected != nil && f.Protected(name) {
 				if fb := f.viaFallback(parent, q); fb != nil {
+					f.refusing.Store(true)
 					f.st.DNSFallback.Add(1)
 					logx.Every("dns-refused "+name, 10*time.Minute, logx.Info,
 						"DNS: сеть отказала в имени %s (сервис из настроек) → ответ запасного DNS", name)
@@ -205,6 +224,11 @@ func (f *Forwarder) viaFallback(ctx context.Context, q []byte) []byte {
 			return resp
 		}
 	}
+	return f.viaDoH(ctx, q)
+}
+
+// viaDoH — запрос к DoH-серверам по очереди; ответ — только если в нём есть адреса.
+func (f *Forwarder) viaDoH(ctx context.Context, q []byte) []byte {
 	for _, u := range DoH {
 		resp, err := f.doh(ctx, u, q)
 		if err != nil {
@@ -255,6 +279,19 @@ func (f *Forwarder) doh(ctx context.Context, url string, q []byte) ([]byte, erro
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+}
+
+// queryName — имя из вопроса запроса (нормализованное).
+func queryName(q []byte) (string, bool) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(q); err != nil {
+		return "", false
+	}
+	qs, err := p.Question()
+	if err != nil {
+		return "", false
+	}
+	return normalize(qs.Name.String()), true
 }
 
 // refusal: ответ — отказ в имени (для запроса A/AAAA). Пустой ответ на AAAA

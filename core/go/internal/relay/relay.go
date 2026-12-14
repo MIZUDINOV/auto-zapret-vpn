@@ -68,6 +68,9 @@ type Opts struct {
 	// PrefixUp — байты приложения, уже прочитанные до relay (первый пакет):
 	// отправляются серверу первыми. PrefixDown — так же байты сервера для приложения.
 	PrefixUp, PrefixDown []byte
+	// ObserveDown — видит байты сервера (включая PrefixDown) до записи
+	// приложению; не должен блокироваться. nil — не нужно.
+	ObserveDown func([]byte)
 }
 
 // Result — итог пересылки для журнала.
@@ -84,6 +87,7 @@ type direction struct {
 	bytes    *atomic.Int64
 	counters []*atomic.Int64
 	pkts     *atomic.Int64 // только UDP
+	observe  func([]byte)  // только TCP вниз: наблюдатель (Opts.ObserveDown)
 }
 
 // TCP копирует данные в обе стороны до конца обоих направлений.
@@ -176,8 +180,8 @@ func TCP(client, remote net.Conn, o Opts) Result {
 		}
 	}
 
-	up := direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts}
-	down := direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts}
+	up := direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts, nil}
+	down := direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts, o.ObserveDown}
 	// Сначала байты, прочитанные до relay: ответ сервера приложению, затем
 	// первый пакет приложения серверу.
 	if !writePrefix(client, o.PrefixDown, down) {
@@ -211,6 +215,9 @@ func writePrefix(dst net.Conn, b []byte, d direction) bool {
 	if len(b) == 0 {
 		return true
 	}
+	if d.observe != nil {
+		d.observe(b)
+	}
 	n, err := dst.Write(b)
 	if n > 0 {
 		d.last.Store(time.Now().UnixNano())
@@ -231,6 +238,9 @@ func copyCounting(dst io.Writer, src io.Reader, d direction) (rerr, werr error) 
 		n, err := src.Read(buf)
 		if n > 0 {
 			d.last.Store(time.Now().UnixNano())
+			if d.observe != nil {
+				d.observe(buf[:n])
+			}
 			w, e := dst.Write(buf[:n])
 			if w > 0 {
 				d.bytes.Add(int64(w))
@@ -310,8 +320,8 @@ func UDP(client, remote net.Conn, idle time.Duration, o Opts) Result {
 		}
 	}
 	wg.Add(2)
-	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts}, remote, client, SideServer)
-	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts}, client, remote, SideApp)
+	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts, nil}, remote, client, SideServer)
+	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts, nil}, client, remote, SideApp)
 	wg.Wait()
 
 	res.Up, res.Down = flow.Up.Load(), flow.Down.Load()
