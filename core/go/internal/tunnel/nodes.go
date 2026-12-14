@@ -32,9 +32,12 @@ type nodeCtx struct {
 	hardDone   atomic.Bool  // жёсткое событие соединения уже отправлено
 }
 
-// nodeModes — режимы этапа 2: карантин по умолчанию в тени, хронический — выключен (этап 4).
+// nodeModes — режимы кэша здоровья узлов. Карантин включён по умолчанию (ABBA
+// 2026-12-14: Jojo — тапы ≤3 с 11/20 против 4/20 в тени, Tele2 — Shorts ≤2 с 13/20
+// против 6/20, ухудшений нет); откат — watch.quarantine: observe|off.
+// Хронический уровень — выключен (этап 4).
 func nodeModes(wm policy.Watch) (q, c nodehealth.Mode) {
-	return nodehealth.ParseMode(wm.Quarantine, nodehealth.Observe), nodehealth.ParseMode(wm.Chronic, nodehealth.Off)
+	return nodehealth.ParseMode(wm.Quarantine, nodehealth.On), nodehealth.ParseMode(wm.Chronic, nodehealth.Off)
 }
 
 // allVideoNodes — все DNS-имена IP — узлы раздачи видео (иначе отказ на SYN недопустим).
