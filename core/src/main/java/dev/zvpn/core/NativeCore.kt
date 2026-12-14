@@ -119,8 +119,17 @@ object NativeCore {
     fun networkChanged(dns: List<String>, reset: Boolean, netKey: String) =
         nativeNetworkChanged(dns.joinToString(","), reset, netKey)
 
-    /** Забыть все подобранные стратегии обхода (подбор заново). */
+    /** Забыть все подобранные стратегии обхода (подбор заново); заодно забывается и здоровье узлов. */
     fun forgetStrategies() = nativeForgetStrategies()
+
+    /** Забыть здоровье узлов во всех сетях: карантины, хронические уровни, nodehealth.json. */
+    fun forgetNodes() = nativeForgetNodes()
+
+    /**
+     * Здоровье узлов текущей сети для отладки: первая строка — сводка
+     * (подозрение/карантин/хронические), дальше — по строке на узел.
+     */
+    fun health(): String = nativeHealth()
 
     /**
      * Правки настроек (JSON policy.Overrides) поверх умолчаний ядра. Применяются сразу,
@@ -163,11 +172,13 @@ object NativeCore {
     @JvmStatic private external fun nativeStart(fd: Int, mtu: Int, dns: String, netKey: String, callbacks: CoreCallbacks): String?
     @JvmStatic private external fun nativeNetworkChanged(dns: String, reset: Boolean, netKey: String)
     @JvmStatic private external fun nativeForgetStrategies()
+    @JvmStatic private external fun nativeForgetNodes()
     @JvmStatic private external fun nativeConfigure(overrides: String, wg: Boolean): String?
     @JvmStatic private external fun nativeStop()
     @JvmStatic private external fun nativeStats(): String
     @JvmStatic private external fun nativeJournal(since: Long, max: Int): String
     @JvmStatic private external fun nativeJournalFiles(): String
+    @JvmStatic private external fun nativeHealth(): String
 }
 
 /** Короткие функции записи в общий журнал из Kotlin-кода. */

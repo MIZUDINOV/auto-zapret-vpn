@@ -186,6 +186,14 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	if out == policy.OutBlock {
 		out = policy.OutDirect // метка не уверенная: решим после первого пакета
 	}
+	// Здоровье узлов: видеоузел в карантине — RST без подключения, чтобы
+	// приложение быстрее ушло на запасной узел (этап 2; по умолчанию — тень).
+	var nc nodeCtx
+	if t.admitNode(&nc, pol, in, label, dec, dst) {
+		r.Complete(true)
+		return
+	}
+	defer t.nodeEnd(&nc)
 	remote, err := t.dial(out, dst)
 	if err != nil {
 		reason := st.DialError(err)
@@ -324,10 +332,16 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	st.TCPTotal.Add(1)
 	st.TCPActive.Add(1)
 	relayDone := make(chan struct{})
+	watchDone := make(chan struct{}) // сторож вышел: его последние события учтены
 	var watch *bypassWatch
 	if winner != "" {
+		t.nodeSeen(&nc, pol, dst, first.Host)
 		watch = t.newBypassWatch(bypassKey, winner, dst, remote, &sess.flow, first.Host, pol.Watch())
-		go t.watchBypass(watch, relayDone, sess)
+		watch.node = &nc
+		go func() {
+			defer close(watchDone)
+			t.watchBypass(watch, relayDone, sess)
+		}()
 	}
 	// Хронология потока — для сервисов с обходом (диагностика старта видео).
 	var tl *flowTimeline
@@ -354,6 +368,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	}
 	observeDown := func(b []byte) {
 		now := time.Now()
+		t.nodeActive(&nc, len(b), now)
 		if watch != nil {
 			watch.observeDown(b, now)
 		}
@@ -377,6 +392,13 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	end := time.Now()
 	st.TCPActive.Add(-1)
 	close(relayDone)
+	if watch != nil {
+		// Итог соединения и освобождение пробы — после последних событий сторожа.
+		select {
+		case <-watchDone:
+		case <-time.After(time.Second):
+		}
+	}
 	if watch != nil {
 		if ms := watch.ttfbMs.Load(); ms >= 0 {
 			bypassInfo += fmt.Sprintf(", ttfb %d мс", ms)

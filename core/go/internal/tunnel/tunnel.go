@@ -28,6 +28,7 @@ import (
 	"dev.zvpn/core/internal/dialer"
 	"dev.zvpn/core/internal/dns"
 	"dev.zvpn/core/internal/logx"
+	"dev.zvpn/core/internal/nodehealth"
 	"dev.zvpn/core/internal/policy"
 	"dev.zvpn/core/internal/relay"
 	"dev.zvpn/core/internal/stats"
@@ -65,6 +66,7 @@ type Config struct {
 	Selector *bypass.Selector
 	// NetKey — ключ текущей сети для кэша стратегий.
 	NetKey func() string
+	Nodes  *nodehealth.Store // здоровье узлов (этап 2); nil — без него
 }
 
 // session — одно соединение приложения; реестр нужен, чтобы оборвать все
@@ -80,11 +82,16 @@ type session struct {
 }
 
 type Tunnel struct {
-	cfg    Config
-	s      *stack.Stack
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup // активные обработчики соединений
+	cfg Config
+	// connSeq — номера соединений для кэша здоровья узлов; nodePol — настройки,
+	// с которыми последний раз задан список исключений узлов.
+	nodePol  atomic.Pointer[policy.Engine]
+	nodeBase nodehealth.StatsSnapshot // счётчики кэша здоровья на старте туннеля
+	vhosts   map[string]string        // «сеть|IP» → имя видеоузла из SNI (под hopsMu)
+	s        *stack.Stack
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup // активные обработчики соединений
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
@@ -149,7 +156,10 @@ func Start(cfg Config) (*Tunnel, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots)}
+	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}}
+	if cfg.Nodes != nil {
+		t.nodeBase = cfg.Nodes.Stats()
+	}
 
 	tcpFwd := tcp.NewForwarder(s, 0, tcpMaxInFlight, t.handleTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)

@@ -17,6 +17,7 @@ import (
 	"dev.zvpn/core/internal/bypass"
 	"dev.zvpn/core/internal/desync"
 	"dev.zvpn/core/internal/logx"
+	"dev.zvpn/core/internal/nodehealth"
 	"dev.zvpn/core/internal/policy"
 	"dev.zvpn/core/internal/relay"
 	"dev.zvpn/core/internal/sniff"
@@ -527,6 +528,7 @@ type bypassWatch struct {
 	confirmed atomic.Bool
 	stalled   atomic.Bool
 	judged    atomic.Bool  // смерть уже учтена (сторож или итог) — один раз
+	node      *nodeCtx     // здоровье видеоузла (этап 2); nil или !ok — без учёта
 	ttfbMs    atomic.Int64 // от запроса до начала ответа; -1 — не было
 }
 
@@ -598,6 +600,9 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 	served := func() {
 		for _, v := range tr.TakeServed() {
 			st.EpServed.Add(1)
+			if w.node != nil {
+				t.nodeReport(w.node, nodehealth.EvServed, "данные")
+			}
 			switch {
 			case v.Pos == 1 && !v.Late:
 				w.ttfbMs.Store(v.TTFB.Milliseconds())
@@ -698,10 +703,20 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 				// расти. Быстрый обрыв по заголовкам (раньше срока) — не замер.
 				t.noteTTFBCensored(w.key, v.Since*3/2)
 			}
+			if ev, ok := nodeEvent(v.Kind, v.Late, false); ok && w.node != nil {
+				t.nodeReport(w.node, ev, v.Detail)
+			}
 			kill(deathOf(v.Kind), v.Detail)
 			return
 		case actShadow:
 			st.EpShadowKills.Add(1)
+			// Тень сторожа (поздний запрос без ответа) — всё равно свидетельство
+			// молчания узла: жёсткое событие для здоровья (одно на соединение).
+			if (v.Kind == vD2None || v.Kind == vD1) && w.node != nil {
+				if ev, ok := nodeEvent(v.Kind, v.Late, false); ok {
+					t.nodeReport(w.node, ev, "тень сторожа: "+v.Detail)
+				}
+			}
 			logx.Infof("сторож [%s] %s: тень — убил бы запрос №%d (%s): %s", w.key, w.dst, v.Pos, v.Kind, v.Detail)
 		case actNone:
 			if v.Kind != vNone && v.Kind != vServed {
@@ -775,6 +790,23 @@ func (t *Tunnel) afterBypass(w *bypassWatch, res relay.Result, sess *session, to
 	right, wrong := w.tr.TakeShadow()
 	t.cfg.Stats.EpShadowRight.Add(int64(right))
 	t.cfg.Stats.EpShadowWrong.Add(int64(wrong))
+	// Сервер действительно закрыл соединение без ответа — событие для здоровья
+	// узла, даже если смерть по прежним правилам не учитывается (тень поздних).
+	// Сброс сервером почти сразу после запроса (<1 с) — истечение простоявшего
+	// соединения, а не молчание узла (план, 1.3): не событие.
+	// Для первого запроса «нет ответа» по итогу — только после срока D2 (раньше
+	// сервер/DPI мог оборвать по иной причине).
+	late := v.Late || v.Pos > 1
+	minSince := time.Second
+	if !late {
+		minSince = t.d2For(w.key, w.strict) - watchTick
+	}
+	if v.Kind != vNone && w.node != nil && !w.stalled.Load() && sess.reset.Load() == nil &&
+		(v.Kind != vD2None || v.Since >= minSince) {
+		if ev, ok := nodeEvent(v.Kind, late, true); ok {
+			t.nodeReport(w.node, ev, "сервер закрыл: "+v.Detail)
+		}
+	}
 	// С Lifetime подтверждение не мешает итогу: «сервер молча оборвал» поздний
 	// неотвеченный запрос — событие для здоровья узла (этап 2); End сам
 	// проверяет порог подтверждения для запроса №1.

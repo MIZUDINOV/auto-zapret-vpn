@@ -39,6 +39,7 @@ import (
 	"dev.zvpn/core/internal/dns"
 	"dev.zvpn/core/internal/journal"
 	"dev.zvpn/core/internal/logx"
+	"dev.zvpn/core/internal/nodehealth"
 	"dev.zvpn/core/internal/policy"
 	"dev.zvpn/core/internal/stats"
 	"dev.zvpn/core/internal/tunnel"
@@ -54,6 +55,7 @@ var (
 	ownerFn   C.zv_owner_fn
 	pol       atomic.Pointer[policy.Engine]
 	selector  *bypass.Selector       // подбор и кэш стратегий; живёт дольше сеанса VPN
+	nodes     *nodehealth.Store      // здоровье узлов (этап 2); живёт дольше сеанса VPN, как selector
 	netKey    atomic.Pointer[string] // ключ текущей сети для кэша стратегий
 	jrn       *journal.Journal
 	current   *tunnel.Tunnel
@@ -96,6 +98,7 @@ func zvInit(protect C.zv_protect_fn, log C.zv_log_fn, owner C.zv_owner_fn, dir *
 		C.free(unsafe.Pointer(cs))
 		C.free(unsafe.Pointer(cm))
 	}
+	nodesInfo := ""
 	if jrn == nil {
 		j, err := journal.Open(C.GoString(dir))
 		if err != nil {
@@ -104,10 +107,17 @@ func zvInit(protect C.zv_protect_fn, log C.zv_log_fn, owner C.zv_owner_fn, dir *
 			return cerr(err)
 		}
 		jrn = j
-		// Запомненные стратегии — рядом с журналом: filesDir/strategies.json.
-		selector = bypass.NewSelector(filepath.Join(filepath.Dir(C.GoString(dir)), "strategies.json"))
+		// Запомненные стратегии и здоровье узлов — рядом с журналом:
+		// filesDir/strategies.json и filesDir/nodehealth.json.
+		files := filepath.Dir(C.GoString(dir))
+		selector = bypass.NewSelector(filepath.Join(files, "strategies.json"))
+		nodes = nodehealth.New(filepath.Join(files, "nodehealth.json"), nodehealth.DefaultParams(), nodehealth.SystemClock())
+		nodesInfo = nodes.LoadInfo()
 	}
 	logx.SetSinks(jrn.Write, logcat)
+	if nodesInfo != "" {
+		logx.Infof("%s", nodesInfo) // итог загрузки nodehealth.json (журнал до SetSinks не пишется)
+	}
 	// Ядро живёт в процессе приложения рядом с UI: ограничиваем аппетит GC.
 	debug.SetMemoryLimit(96 << 20)
 	return nil
@@ -178,6 +188,7 @@ func zvStart(fd C.int, mtu C.int, dnsCsv *C.char, key *C.char) *C.char {
 		Owner:    owner,
 		Selector: selector,
 		NetKey:   currentNetKey,
+		Nodes:    nodes,
 	})
 	if err != nil {
 		logx.Errorf("ядро не запустилось: %v", err)
@@ -230,6 +241,7 @@ func currentNetKey() string {
 }
 
 // zvForgetStrategies — забыть все подобранные стратегии (кнопка в UI / отладка).
+// Здоровье узлов забывается вместе с ними: оно собрано при старых стратегиях.
 //
 //export zvForgetStrategies
 func zvForgetStrategies() {
@@ -237,6 +249,37 @@ func zvForgetStrategies() {
 		selector.Forget()
 		logx.Infof("обход: запомненные стратегии сброшены — подбор заново")
 	}
+	zvForgetNodes()
+}
+
+// zvForgetNodes — забыть здоровье узлов во всех сетях: карантины, хронические
+// уровни и nodehealth.json (отладка, A/B-замеры).
+//
+//export zvForgetNodes
+func zvForgetNodes() {
+	if nodes != nil {
+		nodes.Forget()
+		logx.Infof("узлы: здоровье узлов сброшено — карантинов и хронических нет")
+	}
+}
+
+// zvHealth возвращает состояние узлов текущей сети для отладки: первая строка —
+// сводка, дальше — Store.Dump по строке на узел (free()).
+//
+//export zvHealth
+func zvHealth() *C.char {
+	if nodes == nil {
+		return C.CString("кэш здоровья узлов не создан")
+	}
+	k := currentNetKey()
+	sus, q, chr := nodes.Counts(k)
+	var b strings.Builder
+	fmt.Fprintf(&b, "сеть %s: подозрение %d, карантин %d, хронических %d", k, sus, q, chr)
+	if d := strings.TrimRight(nodes.Dump(k), "\n"); d != "" {
+		b.WriteByte('\n')
+		b.WriteString(d)
+	}
+	return C.CString(b.String())
 }
 
 //export zvStop
@@ -250,6 +293,13 @@ func zvStop() {
 	}
 	if selector != nil {
 		selector.Flush()
+	}
+	// Flush, а не Close: Store, как и selector, живёт дольше сеанса VPN и нужен
+	// следующему zvStart; процесс приложения завершается без отдельного вызова.
+	if nodes != nil {
+		if err := nodes.Flush(); err != nil {
+			logx.Warnf("узлы: nodehealth.json не сохранён: %v", err)
+		}
 	}
 	if jrn != nil {
 		jrn.Flush()
@@ -304,7 +354,11 @@ func zvConfigure(overrides *C.char, wg C.int) *C.char {
 func zvStats() *C.char {
 	mu.Lock()
 	c := counters
+	t := current
 	mu.Unlock()
+	if t != nil {
+		t.SyncNodeStats() // счётчики кэша здоровья узлов — за этот сеанс VPN
+	}
 	b, _ := json.Marshal(c.Snapshot())
 	return C.CString(string(b))
 }

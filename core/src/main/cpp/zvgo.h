@@ -23,7 +23,8 @@ extern void zvLog(int level, char *msg); /* запись Kotlin-части в о
 /* key — ключ сети для кэша стратегий обхода («wifi:…», «cell:…»). */
 extern char *zvStart(int fd, int mtu, char *dnsCsv, char *key);
 extern void zvNetworkChanged(char *dnsCsv, int reset, char *key);
-extern void zvForgetStrategies(void);
+extern void zvForgetStrategies(void); /* заодно забывает и здоровье узлов */
+extern void zvForgetNodes(void);      /* забыть здоровье узлов (карантины, хронические) */
 /* Правки настроек (JSON) поверх умолчаний; wg — WireGuard настроен. NULL — успех. */
 extern char *zvConfigure(char *overrides, int wg);
 extern void zvStop(void);
@@ -31,5 +32,6 @@ extern void zvStop(void);
 extern char *zvStats(void);                                  /* JSON */
 extern char *zvJournal(unsigned long long since, int max);   /* seq\tms\tlevel\tsrc\tmsg\n */
 extern char *zvJournalFiles(void);                           /* пути через \n */
+extern char *zvHealth(void);                                 /* узлы текущей сети, строки через \n */
 
 #endif

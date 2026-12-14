@@ -227,6 +227,13 @@ Java_dev_zvpn_core_NativeCore_nativeForgetStrategies(JNIEnv *env, jclass clazz) 
     zvForgetStrategies();
 }
 
+ZV_EXPORT JNIEXPORT void JNICALL
+Java_dev_zvpn_core_NativeCore_nativeForgetNodes(JNIEnv *env, jclass clazz) {
+    (void) env;
+    (void) clazz;
+    zvForgetNodes();
+}
+
 /* Возвращает null при успехе или текст ошибки. */
 ZV_EXPORT JNIEXPORT jstring JNICALL
 Java_dev_zvpn_core_NativeCore_nativeConfigure(JNIEnv *env, jclass clazz, jstring overrides, jboolean wg) {
@@ -260,4 +267,10 @@ ZV_EXPORT JNIEXPORT jstring JNICALL
 Java_dev_zvpn_core_NativeCore_nativeJournalFiles(JNIEnv *env, jclass clazz) {
     (void) clazz;
     return take_string(env, zvJournalFiles());
+}
+
+ZV_EXPORT JNIEXPORT jstring JNICALL
+Java_dev_zvpn_core_NativeCore_nativeHealth(JNIEnv *env, jclass clazz) {
+    (void) clazz;
+    return take_string(env, zvHealth());
 }
