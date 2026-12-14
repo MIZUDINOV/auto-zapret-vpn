@@ -53,6 +53,10 @@ type Flow struct {
 	// байт (+1, 0 — не было): по нему видно длинный заголовок QUIC Initial.
 	FirstUpAt   atomic.Int64
 	FirstUpByte atomic.Int32
+	// DownWriteAt — UnixNano начала записи куска сервера приложению (только TCP);
+	// 0 — запись не идёт. Долго ненулевое значение — подпор со стороны
+	// приложения: оно не читает, и тишина вниз — не вина сервера.
+	DownWriteAt atomic.Int64
 }
 
 // LastActivity — время последней передачи в любую сторону.
@@ -90,6 +94,7 @@ type direction struct {
 	counters []*atomic.Int64
 	pkts     *atomic.Int64 // только UDP
 	observe  func([]byte)  // только TCP: наблюдатель (Opts.ObserveUp / ObserveDown)
+	writeAt  *atomic.Int64 // только TCP вниз: Flow.DownWriteAt на время записи; nil — не отмечать
 }
 
 // TCP копирует данные в обе стороны до конца обоих направлений.
@@ -182,8 +187,8 @@ func TCP(client, remote net.Conn, o Opts) Result {
 		}
 	}
 
-	up := direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts, o.ObserveUp}
-	down := direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts, o.ObserveDown}
+	up := direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts, o.ObserveUp, nil}
+	down := direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts, o.ObserveDown, &flow.DownWriteAt}
 	// Сначала байты, прочитанные до relay: ответ сервера приложению, затем
 	// первый пакет приложения серверу.
 	if !writePrefix(client, o.PrefixDown, down) {
@@ -220,7 +225,13 @@ func writePrefix(dst net.Conn, b []byte, d direction) bool {
 	if d.observe != nil {
 		d.observe(b)
 	}
+	if d.writeAt != nil {
+		d.writeAt.Store(time.Now().UnixNano())
+	}
 	n, err := dst.Write(b)
+	if d.writeAt != nil {
+		d.writeAt.Store(0)
+	}
 	if n > 0 {
 		d.last.Store(time.Now().UnixNano())
 		d.bytes.Add(int64(n))
@@ -239,11 +250,20 @@ func copyCounting(dst io.Writer, src io.Reader, d direction) (rerr, werr error) 
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
-			d.last.Store(time.Now().UnixNano())
+			now := time.Now().UnixNano()
+			d.last.Store(now)
 			if d.observe != nil {
 				d.observe(buf[:n])
 			}
+			// Наблюдатель не блокируется, поэтому время чтения годится и как
+			// начало записи: без второго чтения часов на кусок.
+			if d.writeAt != nil {
+				d.writeAt.Store(now)
+			}
 			w, e := dst.Write(buf[:n])
+			if d.writeAt != nil {
+				d.writeAt.Store(0)
+			}
 			if w > 0 {
 				d.bytes.Add(int64(w))
 				for _, c := range d.counters {
@@ -322,8 +342,8 @@ func UDP(client, remote net.Conn, idle time.Duration, o Opts) Result {
 		}
 	}
 	wg.Add(2)
-	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts, nil}, remote, client, SideServer)
-	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts, nil}, client, remote, SideApp)
+	go pipe(direction{SideApp, &flow.LastUp, &flow.Up, o.Up, &flow.UpPkts, nil, nil}, remote, client, SideServer)
+	go pipe(direction{SideServer, &flow.LastDown, &flow.Down, o.Down, &flow.DownPkts, nil, nil}, client, remote, SideApp)
 	wg.Wait()
 
 	res.Up, res.Down = flow.Up.Load(), flow.Down.Load()

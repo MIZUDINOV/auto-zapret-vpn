@@ -35,23 +35,31 @@ func respStarted(strict bool, resp int64, big int, tlsOK bool) bool {
 }
 
 // ttfbRing — последние замеры TTFB (от запроса до начала ответа) одной сети и
-// группы: по ним срок D2 = RTT + p95, вместо общих 2 с.
+// группы: по ним срок D2 = RTT + p95, вместо общих 2 с. p95 пересчитывается в
+// add() и хранится: d2From (под hopsMu на каждом запросе) читает его за O(1).
 type ttfbRing struct {
 	v    [64]time.Duration
 	n, i int
+	p    time.Duration // p95 по v[:n]
 }
 
 func (r *ttfbRing) add(d time.Duration) {
 	r.v[r.i] = d
 	r.i = (r.i + 1) % len(r.v)
 	r.n = min(r.n+1, len(r.v))
+	r.p = r.calcP95()
 }
 
-func (r *ttfbRing) p95() time.Duration {
-	s := append([]time.Duration(nil), r.v[:r.n]...)
+// calcP95 — сортировкой копии на стеке, без аллокаций.
+func (r *ttfbRing) calcP95() time.Duration {
+	var buf [len(r.v)]time.Duration
+	s := buf[:r.n]
+	copy(s, r.v[:r.n])
 	slices.Sort(s)
 	return s[min(len(s)-1, len(s)*95/100)]
 }
+
+func (r *ttfbRing) p95() time.Duration { return r.p }
 
 // d2From — срок D2 по замерам TTFB (TTFB уже включает RTT): p95 с запасом
 // 25 % и два тика сторожа, в пределах [floor, d2Max]; мало замеров — d2Max.

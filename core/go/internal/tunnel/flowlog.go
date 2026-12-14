@@ -33,7 +33,7 @@ type flowTimeline struct {
 	nReq               int
 	cur                int // индекс текущего запроса в reqs; -1 — нет
 
-	rec tlsTail
+	rec recParser // записи TLS сервера (episode.go)
 }
 
 type flowReq struct {
@@ -110,7 +110,9 @@ func (t *flowTimeline) down(b []byte, now time.Time) {
 	t.lastDown = at
 	t.downN += int64(len(b))
 	t.downSinceUp = true
-	big := t.rec.feed(b)
+	big0 := t.rec.big
+	t.rec.feed(b)
+	big := t.rec.big - big0
 	if t.cur >= 0 {
 		r := &t.reqs[t.cur]
 		if r.ttfb < 0 {
@@ -160,70 +162,6 @@ func (t *flowTimeline) Summary(end time.Time) string {
 		b.WriteString("; " + s)
 	}
 	return b.String()
-}
-
-// tlsTail — длины TLS-записей сервера за всё соединение: счёт и последние
-// tlsTailN. По длине последних записей видно, закрыл ли сервер TLS сам
-// (close_notify в TLS 1.3 — запись длиной 19, GOAWAY HTTP/2 — около 34) или
-// соединение оборвано без них.
-type tlsTail struct {
-	hdr    [5]byte
-	hdrN   int
-	remain int
-	n      int
-	last   [tlsTailN]int
-	broken bool
-}
-
-const tlsTailN = 4
-
-// feed возвращает, сколько записей с данными (≥ tlsBigRecord) начато в b.
-func (r *tlsTail) feed(b []byte) (big int) {
-	for len(b) > 0 && !r.broken {
-		if r.remain > 0 {
-			k := min(r.remain, len(b))
-			r.remain -= k
-			b = b[k:]
-			continue
-		}
-		r.hdr[r.hdrN] = b[0]
-		r.hdrN++
-		b = b[1:]
-		if r.hdrN < 5 {
-			continue
-		}
-		r.hdrN = 0
-		if r.hdr[0] < 0x14 || r.hdr[0] > 0x18 || r.hdr[1] != 3 {
-			r.broken = true
-			return big
-		}
-		r.remain = int(r.hdr[3])<<8 | int(r.hdr[4])
-		if r.remain >= tlsBigRecord {
-			big++
-		}
-		copy(r.last[:], r.last[1:])
-		r.last[tlsTailN-1] = r.remain
-		r.n++
-	}
-	return big
-}
-
-func (r *tlsTail) String() string {
-	if r.n == 0 {
-		return ""
-	}
-	if r.broken {
-		return "не TLS"
-	}
-	var l []string
-	for _, v := range r.last[max(0, tlsTailN-r.n):] {
-		l = append(l, fmt.Sprint(v))
-	}
-	s := fmt.Sprintf("записей TLS %d, последние %s", r.n, strings.Join(l, ","))
-	if r.remain > 0 || r.hdrN > 0 {
-		s += ", конец посреди записи"
-	}
-	return s
 }
 
 // flowSize — как size() (tunnel.go, только linux), для тестов на Windows.

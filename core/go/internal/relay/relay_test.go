@@ -184,3 +184,71 @@ func TestTCPPrefixes(t *testing.T) {
 		t.Fatalf("res %+v up %d down %d", res, up.Load(), down.Load())
 	}
 }
+
+// waitFor ждёт выполнения условия до 2 с.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("не дождались: %s", what)
+}
+
+// DownWriteAt ненулевой, пока запись приложению висит (приложение не читает),
+// и 0 после её завершения и после конца relay.
+func TestTCPDownWriteAt(t *testing.T) {
+	app, client := net.Pipe()    // net.Pipe: запись ждёт, пока другая сторона прочтёт
+	remote, server := net.Pipe() // ядро ↔ сервер
+	defer app.Close()
+	defer server.Close()
+	flow := &Flow{}
+	start := time.Now().UnixNano()
+	done := make(chan Result, 1)
+	go func() { done <- TCP(client, remote, Opts{Flow: flow, PrefixDown: []byte("SRV:")}) }()
+
+	read := func(want string) {
+		t.Helper()
+		buf := make([]byte, len(want))
+		if _, err := io.ReadFull(app, buf); err != nil || string(buf) != want {
+			t.Fatalf("app got %q, %v", buf, err)
+		}
+	}
+	busy := func() bool { return flow.DownWriteAt.Load() != 0 }
+	idle := func() bool { return flow.DownWriteAt.Load() == 0 }
+
+	// PrefixDown: приложение не читает — запись висит.
+	waitFor(t, "запись PrefixDown", busy)
+	if at := flow.DownWriteAt.Load(); at < start || at > time.Now().UnixNano() {
+		t.Fatalf("DownWriteAt %d вне [%d, now]", at, start)
+	}
+	read("SRV:")
+	waitFor(t, "сброс после PrefixDown", idle)
+
+	// Кусок сервера: то же в copyCounting.
+	go server.Write([]byte("data"))
+	waitFor(t, "запись куска сервера", busy)
+	time.Sleep(20 * time.Millisecond)
+	if !busy() {
+		t.Fatal("DownWriteAt сброшен, хотя запись ещё висит")
+	}
+	read("data")
+	waitFor(t, "сброс после куска", idle)
+
+	// Запись висит, приложение закрылось: relay завершается, отметка снята.
+	go server.Write([]byte("more"))
+	waitFor(t, "вторая запись", busy)
+	app.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("relay did not finish")
+	}
+	if !idle() {
+		t.Fatalf("DownWriteAt после конца relay = %d", flow.DownWriteAt.Load())
+	}
+	if flow.Up.Load() != 0 {
+		t.Fatalf("вверх ничего не шло, а Up=%d", flow.Up.Load())
+	}
+}

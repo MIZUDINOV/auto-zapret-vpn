@@ -35,6 +35,42 @@ type BypassOverride struct {
 	Strategies  []string `json:"strategies,omitempty"`
 	BudgetMs    *int     `json:"budgetMs,omitempty"`
 	MaxAttempts *int     `json:"maxAttempts,omitempty"`
+	// Watch — правка режимов сторожа; поля накладываются по одному.
+	Watch *WatchOverride `json:"watch,omitempty"`
+}
+
+// WatchOverride — правка Bypass.Watch: nil — оставить значение умолчаний.
+// Пустой список nodeExempt ([]) очищает список умолчаний.
+type WatchOverride struct {
+	Episodes     *string   `json:"episodes,omitempty"`
+	HeadersKill  *string   `json:"headersKill,omitempty"`
+	LateStall    *string   `json:"lateStall,omitempty"`
+	Quarantine   *string   `json:"quarantine,omitempty"`
+	Chronic      *string   `json:"chronic,omitempty"`
+	Sweep        *string   `json:"sweep,omitempty"`
+	NodeExempt   *[]string `json:"nodeExempt,omitempty"`
+	DeathDemotes *bool     `json:"deathDemotes,omitempty"`
+}
+
+// apply накладывает правку на w.
+func (o *WatchOverride) apply(w *Watch) {
+	set := func(dst *string, v *string) {
+		if v != nil {
+			*dst = *v
+		}
+	}
+	set(&w.Episodes, o.Episodes)
+	set(&w.HeadersKill, o.HeadersKill)
+	set(&w.LateStall, o.LateStall)
+	set(&w.Quarantine, o.Quarantine)
+	set(&w.Chronic, o.Chronic)
+	set(&w.Sweep, o.Sweep)
+	if o.NodeExempt != nil {
+		w.NodeExempt = slices.Clone(*o.NodeExempt)
+	}
+	if o.DeathDemotes != nil {
+		w.DeathDemotes = *o.DeathDemotes
+	}
 }
 
 // ParseOverrides читает правки; пустая строка — без правок.
@@ -131,6 +167,9 @@ func Merge(def Config, o Overrides) (Config, []string) {
 		if b.MaxAttempts != nil {
 			c.Bypass.MaxAttempts = *b.MaxAttempts
 		}
+		if b.Watch != nil {
+			b.Watch.apply(&c.Bypass.Watch)
+		}
 	}
 	return c, warn
 }
@@ -154,6 +193,7 @@ func clone(c Config) Config {
 	}
 	out.Bypass.Strategies = slices.Clone(c.Bypass.Strategies)
 	out.Bypass.SniffPorts = slices.Clone(c.Bypass.SniffPorts)
+	out.Bypass.Watch = c.Bypass.Watch.clone()
 	return out
 }
 
@@ -189,7 +229,8 @@ func Load(overridesJSON []byte, wgAvailable, strict bool) (Config, []string, err
 // Changes — что поменялось между настройками: All — режим, маршрут по умолчанию
 // или состав сервисов (сбросить все соединения); Services — id сервисов, у
 // которых изменились маршрут, приложения, домены, правила QUIC или сети
-// (сбросить только их соединения).
+// (сбросить только их соединения). Параметры обхода (Bypass, в том числе
+// режимы сторожа Watch) не сравниваются: новые соединения берут их из снимка.
 func Changes(a, b Config) (all bool, services []string) {
 	if a.Mode != b.Mode || a.DefaultRoute != b.DefaultRoute || len(a.Services) != len(b.Services) {
 		return true, nil

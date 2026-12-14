@@ -79,6 +79,41 @@ type Counters struct {
 	QUICFallback         atomic.Int64 // QUIC с подделкой не работал → узлу отказ, откат на TCP
 	BypassFallbackGlobal atomic.Int64 // стратегии группы неприменимы → общие без подделки
 
+	// Сторож эпизодов: суд над каждым запросом (всплеском ≥1 КиБ вверх).
+	EpJudged          atomic.Int64 // эпизодов с вердиктом
+	EpServed          atomic.Int64 // запрос получил данные
+	EpD1              atomic.Int64 // D1: сервер не подтверждает запрос, ядро повторяет
+	EpD2None          atomic.Int64 // D2-пусто: после запроса ни байта вниз
+	EpD2Hdr           atomic.Int64 // D2-заголовки: только мелкие записи, данных нет
+	EpD3              atomic.Int64 // D3: зависание посреди записи
+	EpLaterKills      atomic.Int64 // обрывов на поздних эпизодах (№2 и дальше)
+	EpShadowKills     atomic.Int64 // «убил бы»: вердикт в режиме observe, без обрыва
+	EpShadowRight     atomic.Int64 // «убил бы» оказался верным: данных так и не было
+	EpShadowWrong     atomic.Int64 // «убил бы» оказался ошибочным: данные потом пришли
+	EpSmallSilent     atomic.Int64 // малый всплеск 300–1023 Б, после него ≥2 с тишины вниз
+	WatchBackpressure atomic.Int64 // вердикт отложен: приложение не читает (подпор)
+	WatchWakeups      atomic.Int64 // пробуждений сторожа (батарея)
+
+	// Здоровье узлов (точный IP видеоузла в сети).
+	NodeStrikes        atomic.Int64 // жёстких событий (D2-пусто, D1, молчаливый обрыв)
+	NodeQuarantines    atomic.Int64 // постановок в карантин
+	NodeChronic        atomic.Int64 // переходов в хронический отказ
+	NodeRefused        atomic.Int64 // отказов на SYN (RST без подключения)
+	NodeRefusedChronic atomic.Int64 // из них хроническому узлу
+	NodeShadowRefuse   atomic.Int64 // «отказал бы» в режиме observe
+	NodeShadowDead     atomic.Int64 // «отказал бы» был верным: соединение умерло
+	NodeShadowServed   atomic.Int64 // «отказал бы» был ошибочным: данные пришли
+	NodeInsistProbe    atomic.Int64 // приложение настаивает: соединение пропущено как проба
+	NodeProbeOK        atomic.Int64 // проба получила данные
+	NodeProbeFail      atomic.Int64 // проба умерла
+	NodeVeto           atomic.Int64 // в карантин не поставлен: сработала защита
+	NodeOverCap        atomic.Int64 // пропуск: лимит отказывающих узлов сети
+	NodeBreaker        atomic.Int64 // срабатываний предохранителя сети
+	NodeSkipActive     atomic.Int64 // отказа нет: узел недавно отдавал данные
+	NodeSwept          atomic.Int64 // оборвано соединений пула к узлу в карантине
+	NodeLoaded         atomic.Int64 // записей загружено из файла
+	NodeRefusingNow    atomic.Int64 // отказывающих узлов сейчас (значение, не сумма)
+
 	NetworkResets  atomic.Int64 // сколько раз сеть менялась с обрывом соединений
 	ResetConns     atomic.Int64 // сколько соединений оборвано из-за смены сети
 	HalfCloseIdles atomic.Int64 // закрыто за простой после полузакрытия

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -89,7 +90,86 @@ type Bypass struct {
 	SniffPorts    []int    `json:"sniffPorts"`    // где читать первый пакет приложения
 	FirstReadMs   int      `json:"firstReadMs"`   // сколько ждать конца первого пакета
 	MaxFirstBytes int      `json:"maxFirstBytes"` // предел первого пакета
+	// Watch — режимы сторожа эпизодов и кэша здоровья узлов. Соединения при
+	// смене не сбрасываются: Changes параметры обхода не сравнивает.
+	Watch Watch `json:"watch,omitzero"`
 }
+
+// Режимы функций сторожа (Watch). Пустая строка — умолчание функции.
+const (
+	WatchOff     = "off"     // выключено: прежнее поведение
+	WatchObserve = "observe" // тень: решение считается и пишется в журнал и счётчики, но не исполняется
+	WatchOn      = "on"      // включено
+)
+
+// Watch — выключатели сторожа эпизодов и кэша здоровья узлов
+// (docs/plan-node-health-2026-12-14.md, §4.1). Режим функции — "", off,
+// observe или on; "" — умолчание (на этапе 0 у всех функций — off).
+// Режим читается на каждом SYN, а сторожем — при его создании.
+type Watch struct {
+	Episodes    string `json:"episodes,omitempty"`    // суд над каждым запросом строгого видеосоединения
+	HeadersKill string `json:"headersKill,omitempty"` // быстрый обрыв «только заголовки, тишина»
+	LateStall   string `json:"lateStall,omitempty"`   // поздний D3 (только off|observe)
+	Quarantine  string `json:"quarantine,omitempty"`  // карантин узла: отказ на SYN
+	Chronic     string `json:"chronic,omitempty"`     // хронический отказ узлу (уровни до 4 ч)
+	Sweep       string `json:"sweep,omitempty"`       // чистка пула соединений к узлу в карантине
+	// NodeExempt — IP или имена узлов (rr4---sn-x.googlevideo.com, 4---sn-x),
+	// которым никогда не отказываем.
+	NodeExempt []string `json:"nodeExempt,omitempty"`
+	// DeathDemotes — откат: D1/D2 два раза подряд снова откладывают стратегию
+	// (прежнее поведение). По умолчанию false.
+	DeathDemotes bool `json:"deathDemotes,omitempty"`
+}
+
+// maxNodeExempt — предел списка Watch.NodeExempt.
+const maxNodeExempt = 64
+
+// validate добавляет ошибки режимов и списка исключений.
+func (w Watch) validate(add func(format string, a ...any)) {
+	modes := []struct {
+		name, v string
+		on      bool // допустим ли режим on
+	}{
+		{"episodes", w.Episodes, true},
+		{"headersKill", w.HeadersKill, true},
+		{"lateStall", w.LateStall, false},
+		{"quarantine", w.Quarantine, true},
+		{"chronic", w.Chronic, true},
+		{"sweep", w.Sweep, true},
+	}
+	for _, m := range modes {
+		switch m.v {
+		case "", WatchOff, WatchObserve:
+		case WatchOn:
+			if !m.on {
+				add("bypass.watch.%s: режим on не поддерживается, только off|observe", m.name)
+			}
+		default:
+			if m.on {
+				add("bypass.watch.%s: неверный режим %q (off|observe|on)", m.name, m.v)
+			} else {
+				add("bypass.watch.%s: неверный режим %q (off|observe)", m.name, m.v)
+			}
+		}
+	}
+	if len(w.NodeExempt) > maxNodeExempt {
+		add("bypass.watch.nodeExempt: больше %d узлов: %d", maxNodeExempt, len(w.NodeExempt))
+	}
+	for _, n := range w.NodeExempt {
+		if _, err := netip.ParseAddr(n); err != nil && !validDomain(strings.ToLower(strings.TrimSuffix(n, "."))) {
+			add("bypass.watch.nodeExempt: неверный узел %q (нужен IP или имя)", n)
+		}
+	}
+}
+
+// clone — копия без общих срезов.
+func (w Watch) clone() Watch {
+	w.NodeExempt = slices.Clone(w.NodeExempt)
+	return w
+}
+
+// Watch — режимы сторожа и кэша узлов (копия: срез исключений свой).
+func (e *Engine) Watch() Watch { return e.cfg.Bypass.Watch.clone() }
 
 // Config — полные настройки (умолчания + правки).
 type Config struct {
@@ -180,6 +260,7 @@ func (c Config) Validate(wgAvailable bool) error {
 			add("bypass.sniffPorts: неверный порт %d", p)
 		}
 	}
+	b.Watch.validate(add)
 	return errors.Join(errs...)
 }
 

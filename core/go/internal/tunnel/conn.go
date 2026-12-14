@@ -326,8 +326,8 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	relayDone := make(chan struct{})
 	var watch *bypassWatch
 	if winner != "" {
-		watch = newBypassWatch(bypassKey, winner, dst, sess.flow.Up.Load(), remote, first.Host)
-		go t.watchBypass(watch, &sess.flow, relayDone, sess)
+		watch = t.newBypassWatch(bypassKey, winner, dst, remote, first.Host, pol.Watch())
+		go t.watchBypass(watch, relayDone, sess)
 	}
 	// Хронология потока — для сервисов с обходом (диагностика старта видео).
 	var tl *flowTimeline
@@ -344,19 +344,21 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		if len(b) == 0 {
 			return
 		}
+		now := time.Now()
 		if watch != nil {
-			watch.observeUp(b)
+			watch.observeUp(b, now)
 		}
 		if tl != nil {
-			tl.Up(b)
+			tl.up(len(b), now)
 		}
 	}
 	observeDown := func(b []byte) {
+		now := time.Now()
 		if watch != nil {
-			watch.observeDown(b)
+			watch.observeDown(b, now)
 		}
 		if tl != nil {
-			tl.Down(b)
+			tl.down(b, now)
 		}
 	}
 	if watch == nil && tl == nil {
@@ -390,6 +392,11 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	flowInfo := ""
 	if tl != nil {
 		flowInfo = " | " + tl.Summary(end)
+		if watch != nil {
+			if s := watch.tr.Summary(); s != "" {
+				flowInfo += "; " + s
+			}
+		}
 	}
 	logx.Infof("tcp [%s] %s %s%s: подкл. %d мс%s, ↑%s ↓%s, %s, %s%s",
 		who(label, in.App), dst, out, bypassMark(dec, bypassInfo), connectMs, firstInfo(first, serverFirst, bypassInfo != ""),
