@@ -33,6 +33,18 @@
 узла: к какому из одновременных соединений к нему они относятся — по числу эпизодов,
 числу теней и хвосту пробы в строке соединения (см. Journal.link_*).
 
+Карантин открытого соединения (watch.liveQuarantine): строка сторожа «карантин-тень —
+убил бы запрос №N (узел <уровень>, …)» пишется на открытии нового запроса по уже
+открытому соединению к узлу в карантине/подозрении (RST режима on — «карантин открытого
+соединения — RST запроса №N»), а исход — в строке соединения: «; карантин-тень: №2
+подозрение верно 1800 мс, №3 карантин ошибка данные 240 мс» (верно — данных не было до
+вердикта D2 / RST / закрытия сервером / 10 с; мс — сколько ждал запрос, т. е. сберёг бы
+RST; «неясно N мс (причина)» — короткий ответ, закрыло приложение раньше D2, выгрузка). По
+попытке: «кар-тень: верно N (подозр. M), ошибка K (подозр. L), экономия X с» — экономия
+по верным «карантин» с запросом до старта (не больше, чем от запроса до старта).
+RST режима on считается по классу: «RST N (подозр. M)» — M из N дано узлу в подозрении
+(watch.liveQuarSuspect, строка RST — «(узел подозрение…) …; подозрение (liveQuarSuspect)»).
+
   python uitest/scripts/ytcause.py tools/measure/ui-results/f2ab.csv --journal j.log [--run last]
   python uitest/scripts/ytcause.py tools/measure/ui-results/ab1.csv --pull --run last --csv-out c.csv
 
@@ -51,7 +63,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
-THR = {"video": 3000, "related": 3000, "shorts": 2000, "seek": 2000}
+THR = {"video": 3000, "next": 3000, "related": 3000, "shorts": 2000, "seek": 2000}
 EMPTY_PRE = 2048  # «почти пустое к старту»: меньше стольких байт ответов до старта
 
 # ---------- журнал ----------
@@ -112,6 +124,16 @@ EP_FINAL = re.compile(r"итог на №(\d+): ([^;,]+)")
 EP_SHADOW = re.compile(r", тень (\d+)")
 EP_COUNT = re.compile(r"эпизодов (\d+)")
 ONESIE = re.compile(r"onesie: (.*)$")
+# Карантин открытого соединения (livequar.go): строки сторожа и сегмент строки потока.
+LQ_SHADOW = re.compile(r"^сторож \[(?P<key>[^\]]*)\] (?P<dst>\S+): карантин-тень — убил бы запрос №(?P<pos>\d+) "
+                       r"\(узел (?P<state>[^,)]+)")
+LQ_KILL = re.compile(r"^сторож \[(?P<key>[^\]]*)\] (?P<dst>\S+): карантин открытого соединения — RST запроса №(?P<pos>\d+) "
+                     r"\(узел (?P<state>[^,)]+)")
+LQ_SEG = re.compile(r"; карантин-тень: (?P<items>[^;]*)")
+LQ_ITEM = re.compile(r"№(?P<pos>\d+) (?P<cls>карантин|подозрение) (?:(?P<rst>RST)|верно (?P<right>\d+) мс"
+                     r"(?: \((?P<why>D1|RST|конец|10 с|новый запрос)\))?(?: \(данные позже, (?P<late>\d+) мс\))?"
+                     r"|ошибка данные (?P<wrong>\d+) мс|неясно (?P<unk>\d+) мс \((?P<uwhy>[^)]*)\))")
+LQ_MORE = re.compile(r", ещё (\d+)")
 DUR = re.compile(r"(\d+(?:\.\d+)?)(h|ms|µs|us|ns|m|s)")
 LABEL = re.compile(r"^(?P<name>[^·\s]+)·(?P<group>\S+)(?: (?P<host>[^\s(]+))? \((?P<src>[^)]*)\)")
 
@@ -181,7 +203,7 @@ def cluster24(ip):
 class Conn:
     __slots__ = ("end", "start", "dur", "lab", "ip", "port", "strategy", "attempts", "ttfb", "after_death",
                  "up", "down", "end_reason", "reqs", "flow_none", "first_down", "onesie", "sil", "silt", "probes", "line",
-                 "cap", "shadow_n", "shadow_used", "probe_tail", "probe_linked", "probe_t", "kill_t")
+                 "cap", "shadow_n", "shadow_used", "probe_tail", "probe_linked", "probe_t", "kill_t", "lq", "lq_more", "lq_linked")
 
     def kinds(self):
         return sorted({k for k, _ in self.sil.values()})
@@ -258,6 +280,8 @@ def parse_conn(t, m):
     c.onesie = None
     c.sil = {}   # № запроса → (вид, как судили)
     c.silt = {}  # № запроса → время строки сторожа
+    c.lq = {}    # № запроса → исход карантина открытого соединения (parse_lq_item)
+    c.lq_more = 0
     c.line = rest
     if flow:
         if FLOW_NONE.search(flow):
@@ -276,6 +300,14 @@ def parse_conn(t, m):
             else:
                 c.reqs.append({"at": at, "up": up, "ttfb": int(r.group(6)), "data": int(r.group(6)),
                                "down": parse_size(r.group(7))})
+        lm = LQ_SEG.search(reqpart)
+        if lm:
+            items = lm.group("items")
+            for it in LQ_ITEM.finditer(items):
+                c.lq[int(it.group("pos"))] = parse_lq_item(it)
+            mm = LQ_MORE.search(items)
+            c.lq_more = int(mm.group(1)) if mm else 0
+            reqpart = reqpart[:lm.start()] + reqpart[lm.end():]
         ep = reqpart
         km = EP_KILL.search(ep)
         if km:
@@ -290,6 +322,25 @@ def parse_conn(t, m):
         kind = c.end_reason.split(": ")[-1].strip()
         add_sil(c, 1, kind, "RST")
     return c
+
+
+def parse_lq_item(it):
+    """Исход кандидата: res — «верно», «ошибка», «неясно» (короткий ответ, закрыло
+    приложение, выгрузка — why) или «RST»; wait — мс ожидания."""
+    cls = it.group("cls")
+    if it.group("rst"):
+        return {"cls": cls, "res": "RST", "wait": None, "why": "", "late": None}
+    if it.group("unk") is not None:
+        return {"cls": cls, "res": "неясно", "wait": int(it.group("unk")), "why": it.group("uwhy"), "late": None}
+    if it.group("right") is not None:
+        return {"cls": cls, "res": "верно", "wait": int(it.group("right")), "why": it.group("why") or "D2",
+                "late": int(it.group("late")) if it.group("late") else None}
+    return {"cls": cls, "res": "ошибка", "wait": int(it.group("wrong")), "why": "данные", "late": None}
+
+
+def lq_class(state):
+    """Уровень узла из строки сторожа → класс исхода (как в сегменте строки потока)."""
+    return "подозрение" if state.strip().startswith("подозрение") else "карантин"
 
 
 def add_sil(c, pos, kind, how):
@@ -365,6 +416,13 @@ class Journal:
             ip, _ = split_dst(m.group("dst"))
             self.events.append({"t": t, "kind": "death", "ip": ip, "verdict": m.group("kind").strip()})
             return
+        for rx, how in ((LQ_SHADOW, "тень"), (LQ_KILL, "RST")):
+            m = rx.match(msg)
+            if m:
+                ip, _ = split_dst(m.group("dst"))
+                self.events.append({"t": t, "kind": "lq", "how": how, "ip": ip, "pos": int(m.group("pos")),
+                                    "cls": lq_class(m.group("state")), "state": m.group("state").strip()})
+                return
         for rx, kind in ((SHADOW, "тень"), (LOGONLY, "журнал")):
             m = rx.match(msg)
             if m:
@@ -468,7 +526,26 @@ class Journal:
             best.kill_t = e["t"]
         return best
 
+    def link_lq(self, e):
+        """Строка «карантин-тень»/«RST запроса» → соединение и исход по № из сегмента
+        «; карантин-тень: …» его строки. Годятся соединения к тому же IP, живые в момент
+        строки и старше 1 с к нему (кандидат — запрос по соединению старше lqMinAge), с
+        исходом этого № ещё не привязанным; из них — с тем же классом, затем с запросом
+        в строке потока около момента строки, затем раньше начатое."""
+        t = e["t"]
+        cands = [c for c in self.overlapping(e["ip"], t, 200)
+                 if c.start <= t - 1000 + 200 and e["pos"] in c.lq and e["pos"] not in c.lq_linked]
+        if not cands:
+            return None
+        def near(c):
+            return any(abs(c.start + r["at"] - t) <= 500 for r in c.reqs)
+        c = min(cands, key=lambda c: (c.lq[e["pos"]]["cls"] != e["cls"], not near(c), c.start))
+        c.lq_linked.add(e["pos"])
+        return c
+
     def link(self):
+        for c in self.conns:
+            c.lq_linked = set()
         self.by_ip = defaultdict(list)
         for c in self.conns:
             self.by_ip[c.ip].append(c)
@@ -483,6 +560,14 @@ class Journal:
                 e["conn"] = self.link_probe(e)
             elif e["kind"] == "death":
                 e["conn"] = self.link_death(e)
+            elif e["kind"] == "lq":
+                c = e["conn"] = self.link_lq(e)
+                if c is None:
+                    # Соединение не закрылось к концу журнала (или исход не влез в строку).
+                    e["out"] = {"cls": e["cls"], "res": "RST" if e["how"] == "RST" else "?", "wait": None,
+                                "why": "", "late": None}
+                else:
+                    e["out"] = c.lq[e["pos"]]
 
 
 def conn_sil(c):
@@ -657,6 +742,22 @@ def window_stats(jr, wa, wb, play):
     w.probes.update(e["verdict"] for e in w.probe_orphans)
     sc = {id(c) for c in silent}
     w.probe_sil = Counter(v for c in w.probe_conns if id(c) in sc for v in c.probes)
+    # Карантин открытого соединения: строки сторожа с моментом в окне (каждая — в одном окне).
+    lq = [e for e in ev if e["kind"] == "lq"]
+    w.lq = lq
+    def n(res, cls, pre=False):
+        return sum(1 for e in lq if e["out"]["res"] == res and e["out"]["cls"] == cls and (not pre or e["t"] < play))
+    w.lq_right, w.lq_sright = n("верно", "карантин"), n("верно", "подозрение")
+    w.lq_wrong, w.lq_swrong = n("ошибка", "карантин"), n("ошибка", "подозрение")
+    w.lq_rst = sum(1 for e in lq if e["out"]["res"] == "RST")
+    w.lq_srst = n("RST", "подозрение")  # из lq_rst: RST узлу в подозрении (liveQuarSuspect)
+    w.lq_unclear = sum(1 for e in lq if e["out"]["res"] == "неясно")
+    w.lq_unk = sum(1 for e in lq if e["out"]["res"] == "?")
+    w.lq_right_pre = n("верно", "карантин", True)
+    # Экономия до старта: ожидание верных «карантин», начатых до старта, — не дольше,
+    # чем от запроса до старта (мс).
+    w.lq_save_pre = sum(min(e["out"]["wait"], play - e["t"]) for e in lq
+                        if e["out"]["res"] == "верно" and e["out"]["cls"] == "карантин" and e["t"] < play)
     return w
 
 
@@ -752,6 +853,16 @@ def attempt_line(a):
         parts.append(f"onesie-обрезов {w.ocut}")
     if w.probes:
         parts.append("проба: " + fmt_counter(w.probes))
+    if w.lq:
+        lq = (f"кар-тень: верно {w.lq_right} (подозр. {w.lq_sright}), ошибка {w.lq_wrong} (подозр. {w.lq_swrong}), "
+              f"экономия {w.lq_save_pre / 1000:.1f} с")
+        if w.lq_rst:
+            lq += f", RST {w.lq_rst}" + (f" (подозр. {w.lq_srst})" if w.lq_srst else "")
+        if w.lq_unclear:
+            lq += f", неясно {w.lq_unclear}"
+        if w.lq_unk:
+            lq += f", без исхода {w.lq_unk}"
+        parts.append(lq)
     f = a.fix
     parts.append(f"первые {(a.fix_end - a.t0) / 1000:.1f}с: тишина {sum(f.sil.values())}, пустых {f.empty}, "
                  f"карантин-RST {f.qrst}")
@@ -890,6 +1001,8 @@ def summary(atts, out):
         out("пробы пути в окнах: " + fmt_counter(pr_all) + ("; у соединений с тишиной: " + fmt_counter(pr_sil) if pr_sil else ""))
     else:
         out("пробы пути: строк «проба пути:» в окнах нет")
+    # Карантин открытого соединения (по всему окну попытки; до старта — для доли и экономии).
+    lq_lines(cnt, groups, bad, out)
     # Вывод.
     if not lifts:
         out("Вывод: мало данных (нужны и быстрые, и медленные/несостоявшиеся старты).")
@@ -911,6 +1024,49 @@ def summary(atts, out):
     else:
         msg += "; пробы пути не дали вердиктов — вопрос B/C этим журналом не решается"
     out(msg + ".")
+
+
+def lq_lines(cnt, groups, bad, out):
+    """Итоги карантина открытого соединения по серии: исходы по классам, доля попыток
+    с верной тенью «карантин» до старта и сумма возможной экономии до старта."""
+    tot = Counter()
+    for a in cnt:
+        for e in a.full.lq:
+            o = e["out"]
+            tot[(o["cls"], o["res"])] += 1
+    if not tot:
+        out("карантин открытого соединения: строк «карантин-тень» в окнах нет")
+        return
+    def k(cls, res):
+        return tot.get((cls, res), 0)
+    qr, qw, sr, sw = k("карантин", "верно"), k("карантин", "ошибка"), k("подозрение", "верно"), k("подозрение", "ошибка")
+    qu, su = k("карантин", "неясно"), k("подозрение", "неясно")
+    rst, srst = k("карантин", "RST"), k("подозрение", "RST")
+    unk = sum(v for (c, r), v in tot.items() if r == "?")
+    late = sum(1 for a in cnt for e in a.full.lq if e["out"].get("late"))
+    msg = (f"карантин открытого соединения: карантин верно {qr}, ошибка {qw} (точность {pct(qr, qr + qw)}), "
+           f"неясно {qu}; подозрение верно {sr}, ошибка {sw} (точность {pct(sr, sr + sw)}), неясно {su}")
+    why = Counter("короткий ответ" if e["out"]["why"].startswith("короткий ответ") else e["out"]["why"]
+                  for a in cnt for e in a.full.lq if e["out"]["res"] == "неясно")
+    if why:
+        msg += " [неясно: " + fmt_counter(why) + "]"
+    if rst or srst:
+        msg += f"; RST карантин {rst}, подозрение {srst}"
+    if unk:
+        msg += f"; без исхода {unk}"
+    if late:
+        msg += f"; верных с данными позже {late}"
+    out(msg)
+    row = f"  {'с верной «карантин» до старта':40}"
+    for g, lst in groups:
+        row += f" {g} {pct(sum(1 for a in lst if a.full.lq_right_pre > 0), len(lst))};"
+    row += f" медл.+нет {pct(sum(1 for a in bad if a.full.lq_right_pre > 0), len(bad))}"
+    out(row)
+    save_bad = sum(a.full.lq_save_pre for a in bad)
+    save_all = sum(a.full.lq_save_pre for a in cnt)
+    out(f"  возможная экономия до старта (RST на запросе): всего {save_all / 1000:.1f} с, "
+        f"у медленных и несостоявшихся {save_bad / 1000:.1f} с"
+        + (f" (в среднем {save_bad / 1000 / len(bad):.2f} с на попытку)" if bad else ""))
 
 
 def pull_journal(adb, serial, dest):
@@ -973,7 +1129,8 @@ def main():
     if a.csv_out:
         cols = ["label", "arm", "mode", "i", "ms", "cls", "vconn_pre", "vconn", "empty", "open_before", "sil", "sil_pre",
                 "sil_kinds", "sil_how", "qrst", "qshadow", "quar", "bfail", "battempts_extra", "cfail", "onesie",
-                "probes", "fix_ms", "fix_sil", "fix_rst", "fix_empty", "fix_qrst", "player", "critical", "run"]
+                "probes", "fix_ms", "fix_sil", "fix_rst", "fix_empty", "fix_qrst", "lq_right", "lq_susp_right", "lq_wrong",
+                "lq_susp_wrong", "lq_unclear", "lq_rst", "lq_susp_rst", "lq_save_pre_ms", "player", "critical", "run"]
         with open(a.csv_out, "w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             w.writerow(cols)
@@ -984,6 +1141,7 @@ def main():
                             fmt_counter(y.how, ";"), y.qrst, y.qshadow, y.quar, y.bfail, y.battempts_extra, y.cfail,
                             ";".join(y.onesie), fmt_counter(y.probes, ";"), round(x.fix_end - x.t0),
                             sum(z.sil.values()), z.how.get("RST", 0), z.empty, z.qrst,
+                            y.lq_right, y.lq_sright, y.lq_wrong, y.lq_swrong, y.lq_unclear, y.lq_rst, y.lq_srst, round(y.lq_save_pre),
                             x.player, x.critical, x.row.get("run", "")])
         print(f"# по попыткам: {a.csv_out}")
 

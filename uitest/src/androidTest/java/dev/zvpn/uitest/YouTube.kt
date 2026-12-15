@@ -24,8 +24,25 @@ internal class YouTube(
     private val sh: Shell,
     private val p: Params,
 ) {
-    val w = dev.displayWidth
-    val h = dev.displayHeight
+    // Размеры экрана читаются на каждом обращении: плеер мог развернуться в альбомную.
+    val w: Int get() = dev.displayWidth
+    val h: Int get() = dev.displayHeight
+
+    /**
+     * Портретная ориентация: если плеер ушёл в полноэкранный альбомный режим
+     * (живая трансляция, поворот телефона), выходим «назад», пока экран не станет портретным.
+     * Возвращает true, если пришлось выходить.
+     */
+    fun ensurePortrait(): Boolean {
+        var fixed = false
+        repeat(3) {
+            if (dev.displayWidth <= dev.displayHeight) return fixed
+            dev.pressBack()
+            dev.waitForIdle(1000)
+            fixed = true
+        }
+        return fixed
+    }
 
     private val menu: BySelector = By.pkg(PKG).desc("Меню действий")
     private val touch = Touch(ui)

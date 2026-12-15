@@ -53,7 +53,9 @@ func TestSnapshotHasEveryCounter(t *testing.T) {
 	s := c.Snapshot()
 	for _, k := range []string{"quicRejected", "quicFallbacks", "dnsTypeA", "dnsTypeAAAA", "tcpTotal", "echSeen", "ownerUnknown", "blocked", "halfCloseIdles", "dnsBlockedByResolver",
 		"onesieSeen", "onesieKnown", "onesieWouldCut", "onesieCut", "onesieSelfEnd", "onesieSpared", "onesieRepeat", "onesieRetryAfterCut", "onesieSaveMsSum", "onesieSaveN", "onesieLearned", "onesieSparedKill", "onesieSpareServed", "onesieSpareSilent",
-		"pathProbeDead", "pathProbeAliveSilent", "pathProbeNoKeepaliveAck", "pathProbeAliveData", "pathProbeNoData", "pathProbeLimited", "pathProbeBusy"} {
+		"pathProbeDead", "pathProbeAliveSilent", "pathProbeNoKeepaliveAck", "pathProbeAliveData", "pathProbeNoData", "pathProbeLimited", "pathProbeBusy",
+		"liveQrSeen", "liveQrQuarRight", "liveQrQuarWrong", "liveQrQuarUnknown", "liveQrSuspRight", "liveQrSuspWrong", "liveQrSuspUnknown", "liveQrSaveMsSum", "liveQrSaveN",
+		"liveQrReqHealthy", "liveQrReqProbation", "liveQrKilled", "liveQrKilledSusp", "liveQrLimited", "liveQrLateData"} {
 		if _, ok := s[k]; !ok {
 			t.Errorf("snapshot lacks %q", k)
 		}

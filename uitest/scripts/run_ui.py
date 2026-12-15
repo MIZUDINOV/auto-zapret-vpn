@@ -63,7 +63,7 @@ def main():
     ap.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL", "9313040f"))
     ap.add_argument("--install", action="store_true", help="поставить тестовый APK (adb install -r -t)")
     ap.add_argument("--build", action="store_true", help="перед установкой собрать APK (gradlew)")
-    ap.add_argument("--mode", default="video", choices=["video", "shorts", "seek", "related"])
+    ap.add_argument("--mode", default="video", choices=["video", "next", "shorts", "seek", "related"])
     ap.add_argument("--n", type=int, default=10, help="попыток на арм (без армов — всего)")
     ap.add_argument("--query", help="запрос; несколько через | — по запросу на цикл шаблона (ABBA), без армов — на блок")
     ap.add_argument("--id", help="ролик для seek")

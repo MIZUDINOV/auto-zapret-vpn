@@ -126,6 +126,27 @@ type Counters struct {
 	PathProbeLimited        atomic.Int64 // проба пропущена: общий предел проб за 10 с
 	PathProbeBusy           atomic.Int64 // проба пропущена: на соединении ещё идёт проба прежнего эпизода
 
+	// Карантин открытого соединения (watch.liveQuarantine): новый запрос по уже
+	// открытому (старше 1 с) строгому видеосоединению к узлу в карантине или
+	// подозрении. Верно — ни байта до вердикта D2 / обрыва / закрытия сервером /
+	// 10 с; ошибка — ответ начался; неясно — короткий ответ, приложение закрыло или
+	// послало новый запрос раньше срока D2, выгрузка.
+	LiveQrSeen         atomic.Int64 // кандидатов (карантин и подозрение), строк «карантин-тень»
+	LiveQrQuarRight    atomic.Int64 // узел в карантине (хронический): тишина была
+	LiveQrQuarWrong    atomic.Int64 // узел в карантине: данные пришли
+	LiveQrQuarUnknown  atomic.Int64 // узел в карантине: исход неясен
+	LiveQrSuspRight    atomic.Int64 // узел в подозрении: тишина была
+	LiveQrSuspWrong    atomic.Int64 // узел в подозрении: данные пришли
+	LiveQrSuspUnknown  atomic.Int64 // узел в подозрении: исход неясен
+	LiveQrSaveMsSum    atomic.Int64 // сумма ожидания у верных «карантин» (запрос → вердикт/конец), мс
+	LiveQrSaveN        atomic.Int64 // число слагаемых LiveQrSaveMsSum
+	LiveQrLateData     atomic.Int64 // верные, а данные всё же пришли позже вердикта
+	LiveQrReqHealthy   atomic.Int64 // знаменатель: таких запросов к здоровому узлу
+	LiveQrReqProbation atomic.Int64 // знаменатель: к узлу на испытании
+	LiveQrKilled       atomic.Int64 // режим on: RST на запросе к узлу в карантине (и подозрении — см. LiveQrKilledSusp)
+	LiveQrKilledSusp   atomic.Int64 // из LiveQrKilled: RST узлу в подозрении (watch.liveQuarSuspect)
+	LiveQrLimited      atomic.Int64 // режим on: RST не дан — предел (раз в 2 с на узел), защита узла, проба, уровень узла в тени
+
 	// Здоровье узлов (точный IP видеоузла в сети).
 	NodeStrikes        atomic.Int64 // жёстких событий (D2-пусто, D1, молчаливый обрыв)
 	NodeQuarantines    atomic.Int64 // постановок в карантин

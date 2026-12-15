@@ -32,13 +32,24 @@ internal class Params(private val b: Bundle) {
         return b.getString(key)
     }
 
-    private fun int(key: String, def: Int) = str(key)?.trim()?.toIntOrNull() ?: def
+    fun int(key: String, def: Int) = str(key)?.trim()?.toIntOrNull() ?: def
     private fun long(key: String, def: Long) = str(key)?.trim()?.toLongOrNull() ?: def
     private fun bool(key: String) = str(key)?.trim()?.lowercase() in setOf("1", "true", "yes", "да")
 
     val mode = (str("mode") ?: "video").trim()
     val n = int("n", 10)
-    val queries = (str("query") ?: "nature 4k").split('|').map { it.trim() }.filter { it.isNotEmpty() }
+    // Без -e query — случайные ролики: общий запрос из большого набора, свой порядок на каждую серию.
+    val queries = (str("query")?.split('|')?.map { it.trim() }?.filter { it.isNotEmpty() }
+        ?.takeIf { it.isNotEmpty() } ?: RANDOM_QUERIES.shuffled())
+
+    companion object {
+        val RANDOM_QUERIES = listOf(
+            "музыка", "новости", "путешествия", "рецепты", "футбол", "котики", "наука", "история",
+            "автомобили", "природа", "космос", "обзор", "влог", "юмор", "спорт", "игры", "пианино",
+            "документальный", "дом", "животные", "город", "горы", "море", "техника", "рыбалка",
+            "travel", "cooking", "music live", "documentary", "street food", "drone", "science",
+        )
+    }
     val videoId = str("id")?.trim()?.takeIf { it.isNotEmpty() } ?: "O6dG7anDD-k"
     val label = (str("label") ?: mode).trim().replace(Regex("""[^\p{L}\p{N}._-]+"""), "_")
     val armA = str("armA")

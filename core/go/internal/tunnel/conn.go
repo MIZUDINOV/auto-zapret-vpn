@@ -336,8 +336,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	var watch *bypassWatch
 	if winner != "" {
 		t.nodeSeen(&nc, pol, dst, first.Host)
-		watch = t.newBypassWatch(bypassKey, winner, dst, remote, &sess.flow, first.Host, pol.Watch())
-		watch.node = &nc
+		watch = t.newBypassWatch(bypassKey, winner, dst, remote, &sess.flow, first.Host, pol.Watch(), &nc)
 		go func() {
 			defer close(watchDone)
 			t.watchBypass(watch, relayDone, sess)
@@ -429,6 +428,10 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		flowInfo = " | " + tl.Summary(end)
 		if watch != nil {
 			if s := watch.tr.Summary(); s != "" {
+				flowInfo += "; " + s
+			}
+			// До onesie: разбор журнала (ytcause.py) берёт всё после «; onesie: ».
+			if s := watch.tr.LiveSummary(); s != "" {
 				flowInfo += "; " + s
 			}
 			if s := watch.tr.OnesieSummary(); s != "" {

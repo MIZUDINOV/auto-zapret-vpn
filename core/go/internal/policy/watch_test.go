@@ -13,7 +13,8 @@ func TestWatchDefaults(t *testing.T) {
 	d := Default()
 	if w := d.Bypass.Watch; w.Episodes != "" || w.HeadersKill != "" || w.LateStall != "" || w.Quarantine != "" ||
 		w.Chronic != "" || w.Sweep != "" || len(w.NodeExempt) != 0 || w.DeathDemotes ||
-		w.OnesieCut != "" || w.OnesieCutMs != 0 || w.OnesieCutAll || w.PathProbe != "" || w.OnesieSpare != "" {
+		w.OnesieCut != "" || w.OnesieCutMs != 0 || w.OnesieCutAll || w.PathProbe != "" || w.OnesieSpare != "" ||
+		w.LiveQuarantine != "" || w.LiveQuarSuspect {
 		t.Fatalf("умолчания watch: %+v", w)
 	}
 	if strings.Contains(string(d.JSON()), `"watch"`) {
@@ -187,7 +188,7 @@ func TestWatchChangesNoReset(t *testing.T) {
 		Episodes: ptr(WatchOn), HeadersKill: ptr(WatchOn), LateStall: ptr(WatchObserve), Quarantine: ptr(WatchOn),
 		Chronic: ptr(WatchOn), Sweep: ptr(WatchOn), NodeExempt: &[]string{"176.59.62.209"}, DeathDemotes: ptr(true),
 		OnesieCut: ptr(WatchOn), OnesieCutMs: ptr(2500), OnesieCutAll: ptr(true), PathProbe: ptr(WatchOff),
-		OnesieSpare: ptr(WatchOn),
+		OnesieSpare: ptr(WatchOn), LiveQuarantine: ptr(WatchOn), LiveQuarSuspect: ptr(true),
 	}}})
 	if all, s := Changes(a, b); all || len(s) != 0 {
 		t.Fatalf("смена watch сбрасывает соединения: all=%v services=%v", all, s)
@@ -328,5 +329,100 @@ func TestWatchOnesieSpare(t *testing.T) {
 	}
 	if w := o.Bypass.Watch; w.OnesieSpare == nil || *w.OnesieSpare != WatchOff || w.OnesieCut != nil || w.PathProbe != nil {
 		t.Fatalf("override %+v", w)
+	}
+}
+
+// Карантин открытого соединения: off|observe|on ("" — observe в туннеле);
+// прочее отклоняется; правка накладывается по одному полю и переживает JSON.
+func TestWatchLiveQuarantine(t *testing.T) {
+	for _, m := range []string{"", WatchOff, WatchObserve, WatchOn} {
+		c := Default()
+		c.Bypass.Watch.LiveQuarantine = m
+		if err := c.Validate(false); err != nil {
+			t.Errorf("%q: %v", m, err)
+		}
+	}
+	for _, m := range []string{"yes", "ON", " ", "shadow"} {
+		c := Default()
+		c.Bypass.Watch.LiveQuarantine = m
+		if err := c.Validate(false); err == nil || !strings.Contains(err.Error(), "bypass.watch.liveQuarantine") {
+			t.Errorf("%q: %v", m, err)
+		}
+	}
+	if c, _, err := Load([]byte(`{"bypass":{"watch":{"liveQuarantine":"kill"}}}`), false, true); err == nil || c.Bypass.Watch.LiveQuarantine != "" {
+		t.Fatalf("liveQuarantine=kill принят: %v", err)
+	}
+	c, warn, err := Load([]byte(`{"bypass":{"watch":{"liveQuarantine":"on"}}}`), false, true)
+	if err != nil || len(warn) != 0 {
+		t.Fatalf("err=%v warn=%v", err, warn)
+	}
+	if w := c.Bypass.Watch; w.LiveQuarantine != WatchOn || w.Quarantine != "" || w.Episodes != "" {
+		t.Fatalf("watch %+v", w)
+	}
+	if !strings.Contains(string(c.JSON()), `"liveQuarantine": "on"`) {
+		t.Fatal("liveQuarantine нет в JSON")
+	}
+	if p, err := Parse(c.JSON(), false); err != nil || p.Bypass.Watch.LiveQuarantine != WatchOn {
+		t.Fatalf("roundtrip: %+v %v", p.Bypass.Watch, err)
+	}
+	def := Default()
+	def.Bypass.Watch = Watch{LiveQuarantine: WatchOn, Quarantine: WatchObserve}
+	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{Episodes: ptr(WatchOn)}}})
+	if w := c.Bypass.Watch; w.LiveQuarantine != WatchOn || w.Episodes != WatchOn || w.Quarantine != WatchObserve {
+		t.Fatalf("по полю: %+v", w)
+	}
+	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{LiveQuarantine: ptr(WatchOff)}}})
+	if w := c.Bypass.Watch; w.LiveQuarantine != WatchOff || w.Quarantine != WatchObserve {
+		t.Fatalf("правка: %+v", w)
+	}
+	var o Overrides
+	if err := json.Unmarshal([]byte(`{"bypass":{"watch":{"liveQuarantine":"observe"}}}`), &o); err != nil {
+		t.Fatal(err)
+	}
+	if w := o.Bypass.Watch; w.LiveQuarantine == nil || *w.LiveQuarantine != WatchObserve || w.Quarantine != nil {
+		t.Fatalf("override %+v", w)
+	}
+}
+
+// RST подозрения (опыт ABBA): bool, по умолчанию false (в JSON нет); правка
+// накладывается по одному полю, не трогая liveQuarantine, и переживает JSON.
+func TestWatchLiveQuarSuspect(t *testing.T) {
+	c, warn, err := Load([]byte(`{"bypass":{"watch":{"liveQuarantine":"on","liveQuarSuspect":true}}}`), false, true)
+	if err != nil || len(warn) != 0 {
+		t.Fatalf("err=%v warn=%v", err, warn)
+	}
+	if w := c.Bypass.Watch; !w.LiveQuarSuspect || w.LiveQuarantine != WatchOn || w.Quarantine != "" {
+		t.Fatalf("watch %+v", w)
+	}
+	if !strings.Contains(string(c.JSON()), `"liveQuarSuspect": true`) {
+		t.Fatal("liveQuarSuspect нет в JSON")
+	}
+	if p, err := Parse(c.JSON(), false); err != nil || !p.Bypass.Watch.LiveQuarSuspect {
+		t.Fatalf("roundtrip: %+v %v", p.Bypass.Watch, err)
+	}
+	if strings.Contains(string(Default().JSON()), "liveQuarSuspect") {
+		t.Fatal("false попал в JSON")
+	}
+	def := Default()
+	def.Bypass.Watch = Watch{LiveQuarantine: WatchOn, LiveQuarSuspect: true}
+	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{LiveQuarantine: ptr(WatchObserve)}}})
+	if w := c.Bypass.Watch; !w.LiveQuarSuspect || w.LiveQuarantine != WatchObserve {
+		t.Fatalf("по полю: %+v", w)
+	}
+	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{LiveQuarSuspect: ptr(false)}}})
+	if w := c.Bypass.Watch; w.LiveQuarSuspect || w.LiveQuarantine != WatchOn {
+		t.Fatalf("правка: %+v", w)
+	}
+	var o Overrides
+	if err := json.Unmarshal([]byte(`{"bypass":{"watch":{"liveQuarantine":"on","liveQuarSuspect":true}}}`), &o); err != nil {
+		t.Fatal(err)
+	}
+	w := o.Bypass.Watch
+	if w.LiveQuarSuspect == nil || !*w.LiveQuarSuspect || w.LiveQuarantine == nil || *w.LiveQuarantine != WatchOn || w.Quarantine != nil {
+		t.Fatalf("override %+v", w)
+	}
+	c, _ = Merge(Default(), o)
+	if c.Bypass.Watch.LiveQuarantine != WatchOn || !c.Bypass.Watch.LiveQuarSuspect {
+		t.Fatalf("merge %+v", c.Bypass.Watch)
 	}
 }

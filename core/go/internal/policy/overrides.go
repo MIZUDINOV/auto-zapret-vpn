@@ -55,6 +55,10 @@ type WatchOverride struct {
 	OnesieCutAll *bool     `json:"onesieCutAll,omitempty"`
 	PathProbe    *string   `json:"pathProbe,omitempty"`
 	OnesieSpare  *string   `json:"onesieSpare,omitempty"`
+	// LiveQuarantine — карантин открытого соединения (off|observe|on).
+	LiveQuarantine *string `json:"liveQuarantine,omitempty"`
+	// LiveQuarSuspect — RST и узлу в подозрении при liveQuarantine=on.
+	LiveQuarSuspect *bool `json:"liveQuarSuspect,omitempty"`
 }
 
 // apply накладывает правку на w.
@@ -85,6 +89,10 @@ func (o *WatchOverride) apply(w *Watch) {
 	}
 	set(&w.PathProbe, o.PathProbe)
 	set(&w.OnesieSpare, o.OnesieSpare)
+	set(&w.LiveQuarantine, o.LiveQuarantine)
+	if o.LiveQuarSuspect != nil {
+		w.LiveQuarSuspect = *o.LiveQuarSuspect
+	}
 }
 
 // ParseOverrides читает правки; пустая строка — без правок.

@@ -123,6 +123,8 @@ type Tunnel struct {
 	onesie onesieHosts // стартовые узлы Onesie по сетям (onesie.go)
 
 	pathLim pathLimiter // общий предел проб пути (pathprobe.go)
+
+	liveKills liveKillLimiter // предел RST карантина открытого соединения на узел (livequar.go)
 }
 
 func Start(cfg Config) (*Tunnel, error) {

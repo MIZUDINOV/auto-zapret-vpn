@@ -21,7 +21,7 @@ import sys
 from collections import OrderedDict, defaultdict
 
 INF = math.inf
-THR = {"video": 3000, "related": 3000, "shorts": 2000, "seek": 2000}
+THR = {"video": 3000, "next": 3000, "related": 3000, "shorts": 2000, "seek": 2000}
 Z = 1.959963984540054
 
 

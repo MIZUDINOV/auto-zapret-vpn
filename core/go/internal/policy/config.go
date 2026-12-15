@@ -140,6 +140,22 @@ type Watch struct {
 	// рвём)», без смерти и откладывания стратегии; сервер закончит или закроет
 	// сам. Прочие запросы и соединения — как прежде. Только off|on; "" — off.
 	OnesieSpare string `json:"onesieSpare,omitempty"`
+	// LiveQuarantine — карантин открытого соединения: новый запрос (эпизод,
+	// начатый, когда соединению больше 1 с) по уже открытому строгому
+	// видеосоединению к узлу в карантине (или хроническому). observe — строка
+	// «карантин-тень» в журнале и точность в счётчиках (liveQr*), поведения нет;
+	// on — RST приложению сразу на запросе (не смерть: узел и стратегия не
+	// трогаются), не чаще раза в 2 с на узел. Узел в подозрении — только тень
+	// (без liveQuarSuspect);
+	// тень и при watch.quarantine (для хронического — watch.chronic) не on, и на
+	// соединении-пробе узла.
+	// "" — observe.
+	LiveQuarantine string `json:"liveQuarantine,omitempty"`
+	// LiveQuarSuspect — опыт ABBA: при liveQuarantine=on RST получает и запрос
+	// к узлу в подозрении — так же, как к узлу в карантине (те же защиты узла и
+	// предел RST на узел; тень, если watch.quarantine не on). Здоровье узла не
+	// трогается. При liveQuarantine не on — без действия. По умолчанию false.
+	LiveQuarSuspect bool `json:"liveQuarSuspect,omitempty"`
 }
 
 // Пределы Watch.OnesieCutMs.
@@ -165,6 +181,7 @@ func (w Watch) validate(add func(format string, a ...any)) {
 		{"sweep", w.Sweep, true},
 		{"onesieCut", w.OnesieCut, true},
 		{"pathProbe", w.PathProbe, false},
+		{"liveQuarantine", w.LiveQuarantine, true},
 	}
 	for _, m := range modes {
 		switch m.v {

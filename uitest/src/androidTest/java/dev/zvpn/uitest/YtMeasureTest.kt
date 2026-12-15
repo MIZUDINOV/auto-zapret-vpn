@@ -61,13 +61,17 @@ class YtMeasureTest {
         val scen: Scenario = when (p.mode) {
             "video" -> TapScenario("video")
             "related" -> TapScenario("related")
+            "next" -> NextScenario()
             "shorts" -> ShortsScenario()
             "seek" -> SeekScenario()
-            else -> { fail("mode: video|shorts|seek|related, а не «${p.mode}»"); return }
+            else -> { fail("mode: video|next|shorts|seek|related, а не «${p.mode}»"); return }
         }
         rec.info("серия ${rec.run}: $p; CSV ${rec.path}")
         val idx = mutableMapOf<String, Int>()
         var aborted: String? = null
+        // На время серии — только портрет (авто-поворот телефона и полноэкранный плеер ломают геометрию);
+        // в finally поворот снова отдаётся системе.
+        runCatching { dev.setOrientationPortrait() }
         try {
             blocks@ for (b in p.schedule()) {
                 if (b.overrides != null) sh.overrides(b.overrides)
@@ -83,7 +87,7 @@ class YtMeasureTest {
                     val i = (idx[b.arm] ?: 0) + 1
                     when (val r = scen.attempt(Ctx(b.arm, i, b.k, net))) {
                         Outcome.Counted -> { done++; idx[b.arm] = i; misses = 0 }
-                        Outcome.NotCounted -> if (++misses > 6) {
+                        Outcome.NotCounted -> if (++misses > 15) {
                             aborted = "подряд $misses незасчитанных попыток"; break@blocks
                         }
                         is Outcome.Abort -> { aborted = r.why; break@blocks }
@@ -95,6 +99,7 @@ class YtMeasureTest {
         } finally {
             if (p.withArms) sh.overrides(p.finalOverrides)
             yt.pause()
+            runCatching { dev.unfreezeRotation() }
         }
         aborted?.let {
             rec.info("серия прервана: $it")
@@ -139,6 +144,13 @@ class YtMeasureTest {
                     log.waitStart(t, 20_000)
                     lastTitle = yt.titleAfter("")
                     seen += lastTitle
+                } else {
+                    // Без поиска: открыть стартовый ролик по ссылке, дальше — цепочка похожих.
+                    val t = System.currentTimeMillis()
+                    yt.openUrl("https://www.youtube.com/watch?v=${p.videoId}")
+                    log.waitStart(t, 20_000)
+                    lastTitle = yt.titleAfter("")
+                    seen += lastTitle
                 }
                 yt.pause()
                 yt.dragUp(700)
@@ -151,13 +163,24 @@ class YtMeasureTest {
         }
 
         private var misses = 0
+        private var reopen = 0
 
         override fun attempt(c: Ctx): Outcome {
             yt.pause()
+            if (yt.ensurePortrait()) rec.info("плеер был в альбомной ориентации — вышел назад")
             val y = yt.cardY()
             if (y == null) {
-                if (++misses > 8) return Outcome.Abort("нет карточек на экране")
-                yt.dragUp(600)
+                misses++
+                if (misses > 12) return Outcome.Abort("нет карточек на экране")
+                if (kind == "video" && misses % 3 == 0) {
+                    // Список не листается или пуст — новый случайный запрос вместо обрыва серии.
+                    val q = p.queries[(reopen++ + 1) % p.queries.size]
+                    rec.info("карточек нет — новый поиск «$q»")
+                    query = q
+                    yt.openSearch(q)
+                } else {
+                    yt.dragUp(600)
+                }
                 return Outcome.NotCounted
             }
             misses = 0
@@ -195,6 +218,61 @@ class YtMeasureTest {
             yt.pause()
             // К следующей карточке: открытую (кнопка меню на y+cardOffset) — под строку поиска.
             if (!yt.dragUp(y + p.cardOffset - 150)) yt.dragUp(y + p.cardOffset - 150)
+            return if (repeat) Outcome.NotCounted else Outcome.Counted
+        }
+    }
+
+    /**
+     * Случайные ролики подряд: кнопка «следующее видео» в плеере (как пользователь листает
+     * рекомендации). Старт — один ролик по ссылке, дальше только «следующее», без поиска.
+     * Кнопки плеера нет в дереве доступности — координаты (-e nextX/nextY), по умолчанию
+     * для 1080×2340 в портрете: плеер [0,80][1080,688], «следующее» ≈ (780,384).
+     */
+    private inner class NextScenario : Scenario {
+        private var started = false
+        private val seen = mutableSetOf<String>()
+        private var lastTitle = ""
+        private var misses = 0
+
+        override fun prepare(b: Params.Block): String? {
+            if (started) return null
+            started = true
+            val t = System.currentTimeMillis()
+            yt.openUrl("https://www.youtube.com/watch?v=${p.videoId}")
+            log.waitStart(t, 20_000)
+            lastTitle = yt.titleAfter("")
+            if (lastTitle.isNotEmpty()) seen += lastTitle
+            Thread.sleep(4000) // управление плеера прячется
+            return null
+        }
+
+        override fun attempt(c: Ctx): Outcome {
+            if (yt.ensurePortrait()) rec.info("плеер был в альбомной ориентации — вышел назад")
+            yt.tap(yt.w / 2, p.int("playerTapY", 230)) // показать управление
+            Thread.sleep(600)
+            markAttempt(c)
+            val t0 = System.currentTimeMillis()
+            yt.tap(p.int("nextX", 780), p.int("nextY", 384))
+            val st = log.waitStart(t0, p.timeoutMs)
+            if (st.ms == null && !st.prepared) {
+                // Плеер ничего не готовил — нажатие не попало в «следующее» (управление было скрыто).
+                row(c, "сбой", null, "-", "", "«следующее» не сработало")
+                if (++misses > 5) return Outcome.Abort("кнопка «следующее» не срабатывает")
+                Thread.sleep(3500) // дать управлению спрятаться
+                return Outcome.NotCounted
+            }
+            misses = 0
+            val title = yt.titleAfter(lastTitle)
+            val pl = player(t0, st)
+            val repeat = st.ms != null && title.isNotEmpty() && title in seen
+            if (repeat) {
+                row(c, "повтор", st.ms, st.role, title, st.note(), pl)
+            } else {
+                if (title.isNotEmpty()) seen += title
+                row(c, c.i.toString(), st.ms, st.role, title, note(if (st.ms == null) "таймаут" else "", st.note()), pl)
+            }
+            lastTitle = title
+            Thread.sleep(p.holdMs) // ролик реально идёт, управление прячется
             return if (repeat) Outcome.NotCounted else Outcome.Counted
         }
     }

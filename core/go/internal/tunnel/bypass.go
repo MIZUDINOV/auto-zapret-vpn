@@ -536,7 +536,7 @@ type bypassWatch struct {
 	spared    bool                      // Onesie не рвём: счётчик уже учтён (только горутина сторожа)
 }
 
-func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, remote net.Conn, flow *relay.Flow, host string, wm policy.Watch) *bypassWatch {
+func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, remote net.Conn, flow *relay.Flow, host string, wm policy.Watch, nc *nodeCtx) *bypassWatch {
 	strict := key.Group == "video" && isVideoNode(host)
 	// Этап 1: поздние запросы узлов видео по умолчанию судятся в тени (observe).
 	episodes, _ := ParseMode(wm.Episodes, ModeObserve)
@@ -547,8 +547,15 @@ func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, r
 	onesie, _ := ParseMode(wm.OnesieCut, ModeObserve)
 	pathMode := pathProbeMode(wm.PathProbe, strict)
 	lifetime := strict && episodes != ModeOff
+	// Карантин открытого соединения: по умолчанию тень; только узлы видео с
+	// учётом здоровья (nodeCtx).
+	live, _ := ParseMode(wm.LiveQuarantine, ModeObserve)
 	if !strict { // быстрые правила — только для узлов видео (план, раздел 1.1)
-		headers, late, onesie = ModeOff, ModeOff, ModeOff
+		headers, late, onesie, live = ModeOff, ModeOff, ModeOff, ModeOff
+	}
+	var nodes liveNodes
+	if live != ModeOff && nc != nil && nc.ok && t.cfg.Nodes != nil {
+		nodes = liveNodeLookup{t: t, nc: nc}
 	}
 	now := time.Now()
 	known := onesie != ModeOff && t.onesie.known(key.Net, host, now)
@@ -564,7 +571,9 @@ func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, r
 		tr: newEpisodeTracker(epParams{Lifetime: lifetime, Strict: strict, D2First: t.d2For(key, strict), D2Later: t.d2LaterFor(key),
 			Episodes: episodes, HeadersKill: headers, LateStall: late, ConfirmNeed: t.confirmNeed(key),
 			OnesieCut: onesie, OnesieCutAt: time.Duration(wm.OnesieCutMs) * time.Millisecond, OnesieKnown: known,
-			OnesieGate: gate, OnesieSpare: strict && wm.OnesieSpare == policy.WatchOn}, now)}
+			OnesieGate: gate, OnesieSpare: strict && wm.OnesieSpare == policy.WatchOn, LiveQuar: live,
+			LiveQuarSuspect: wm.LiveQuarSuspect, Nodes: nodes}, now),
+		node: nc}
 	w.ttfbMs.Store(-1)
 	return w
 }
@@ -642,6 +651,7 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 		hr, hw := tr.TakeHdrShadow()
 		st.EpHdrShadowRight.Add(int64(hr))
 		st.EpHdrShadowWrong.Add(int64(hw))
+		t.addLiveStats(tr)
 	}
 	// Без Lifetime — как прежний сторож: первый запрос ждём не дольше watchIdleMax.
 	// С Lifetime ждать бесплатно (без таймера) — заранее открытые соединения тоже судятся.
@@ -674,6 +684,15 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 			if !w.lifetime && !tr.OnesieArmed() { // срок Onesie впереди — ждём его
 				return
 			}
+		}
+		// Карантин открытого соединения — на открытии запроса, раньше отсрочки по
+		// подпору и Check: RST (on) должен успеть до ожидания.
+		if lv := tr.LiveQuar(now); lv.Kind == vLiveQuar {
+			if lv.Act == actKill {
+				t.liveQuarKill(w, sess, lv)
+				return
+			}
+			logx.Infof("сторож [%s] %s: карантин-тень — убил бы запрос №%d %s", w.key, w.dst, lv.Pos, lv.Detail)
 		}
 		if tr.NeedBase() {
 			d2 = t.d2For(w.key, w.strict) // срок — на момент запроса, как прежде
@@ -863,6 +882,46 @@ func (t *Tunnel) onesieCut(w *bypassWatch, sess *session, v verdict) {
 	sess.abort()
 }
 
+// liveQuarKill — RST запроса к узлу в карантине (с watch.liveQuarSuspect — и в
+// подозрении) по открытому соединению (watch.liveQuarantine=on): как у смерти, но это не смерть — ни bypassDead, ни
+// события здоровья узла (он уже в карантине), ни откладывания стратегии, ни
+// замеров TTFB; afterBypass по sess.reset итог не судит.
+func (t *Tunnel) liveQuarKill(w *bypassWatch, sess *session, v verdict) {
+	if w.judged.Swap(true) {
+		return
+	}
+	reason := fmt.Sprintf("обход %s: %s", w.id, v.Kind)
+	sess.reset.Store(&reason)
+	logx.Infof("сторож [%s] %s: %s — RST запроса №%d %s; не смерть: узел и стратегия не трогаются",
+		w.key, w.dst, v.Kind, v.Pos, v.Detail)
+	w.pathProbeEnd()
+	sess.abort()
+}
+
+// addLiveStats — счётчики карантина открытого соединения с прошлого вызова.
+func (t *Tunnel) addLiveStats(tr *episodeTracker) {
+	c := tr.TakeLive()
+	if c == (liveCounts{}) {
+		return
+	}
+	st := t.cfg.Stats
+	st.LiveQrSeen.Add(c.Seen)
+	st.LiveQrQuarRight.Add(c.QuarRight)
+	st.LiveQrQuarWrong.Add(c.QuarWrong)
+	st.LiveQrQuarUnknown.Add(c.QuarUnknown)
+	st.LiveQrSuspRight.Add(c.SuspRight)
+	st.LiveQrSuspWrong.Add(c.SuspWrong)
+	st.LiveQrSuspUnknown.Add(c.SuspUnknown)
+	st.LiveQrSaveMsSum.Add(c.SaveMsSum)
+	st.LiveQrSaveN.Add(c.SaveN)
+	st.LiveQrLateData.Add(c.LateData)
+	st.LiveQrReqHealthy.Add(c.ReqHealthy)
+	st.LiveQrReqProbation.Add(c.ReqProbation)
+	st.LiveQrKilled.Add(c.Killed)
+	st.LiveQrKilledSusp.Add(c.KilledSusp)
+	st.LiveQrLimited.Add(c.Limited)
+}
+
 // onesieEnd — итог профиля Onesie: счётчики и память стартовых узлов.
 func (t *Tunnel) onesieEnd(w *bypassWatch) {
 	r := w.tr.OnesieResult()
@@ -958,6 +1017,7 @@ func (t *Tunnel) afterBypass(w *bypassWatch, res relay.Result, sess *session, to
 	hr, hw := w.tr.TakeHdrShadow()
 	t.cfg.Stats.EpHdrShadowRight.Add(int64(hr))
 	t.cfg.Stats.EpHdrShadowWrong.Add(int64(hw))
+	t.addLiveStats(w.tr) // кандидаты, решённые концом соединения
 	switch w.tr.SpareOutcome() {
 	case spareServed:
 		t.cfg.Stats.OnesieSpareServed.Add(1)

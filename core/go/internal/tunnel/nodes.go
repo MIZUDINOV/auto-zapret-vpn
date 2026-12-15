@@ -189,6 +189,22 @@ func (t *Tunnel) nodeActive(nc *nodeCtx, n int, now time.Time) {
 // nodeActiveChunk — кусок вниз от этого размера — данные (служебные записи мельче).
 const nodeActiveChunk = 4 << 10
 
+// liveNodeLookup — узел соединения для карантина открытого соединения
+// (livequar.go): уровень — снимок кэша здоровья (Store.Peek) с режимами и пробой
+// соединения, предел RST — на узел.
+type liveNodeLookup struct {
+	t  *Tunnel
+	nc *nodeCtx
+}
+
+func (l liveNodeLookup) State() liveNode {
+	return classifyLive(l.t.cfg.Nodes.Peek(l.nc.key), l.nc.q, l.nc.c, l.nc.probe)
+}
+
+func (l liveNodeLookup) TakeKill(now time.Time) bool {
+	return l.t.liveKills.take(l.nc.key, now, liveKillGap)
+}
+
 // nodeEvent — вид события здоровья узла по вердикту сторожа.
 func nodeEvent(k verdictKind, late, fromEnd bool) (nodehealth.Event, bool) {
 	switch k {

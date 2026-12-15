@@ -151,6 +151,13 @@ type epParams struct {
 	// (onesieSpare), RST не получает — D1, D2-пусто и D2-заголовки (и быстрый, и
 	// по сроку) по нему выдаются тенью с Spared. Остальные эпизоды — как прежде.
 	OnesieSpare bool
+	// LiveQuar — карантин открытого соединения (livequar.go): новый запрос по
+	// соединению старше lqMinAge к узлу в карантине — тень (observe) или RST (on).
+	// Nodes — уровень узла соединения; nil — не судится. LiveQuarSuspect —
+	// watch.liveQuarSuspect: в on RST получает и узел в подозрении.
+	LiveQuar        Mode
+	LiveQuarSuspect bool
+	Nodes           liveNodes
 }
 
 // recParser — границы TLS-записей сервера за всё соединение (без предела):
@@ -269,6 +276,7 @@ const (
 	vD3
 	vLateStall
 	vOnesieCut // Onesie по сроку (onesie.go): не смерть, не событие узла
+	vLiveQuar  // карантин открытого соединения (livequar.go): не смерть, не событие узла
 )
 
 func (k verdictKind) String() string {
@@ -287,6 +295,8 @@ func (k verdictKind) String() string {
 		return "поздний D3"
 	case vOnesieCut:
 		return "Onesie по сроку"
+	case vLiveQuar:
+		return "карантин открытого соединения"
 	}
 	return "нет"
 }
@@ -346,6 +356,14 @@ type episode struct {
 	hdrDone, lateDone     bool
 	hdrShadow, hdrScored  bool      // тень быстрого D2-заголовки; её точность уже учтена
 	hdrAt                 time.Time // когда выдана тень быстрого D2-заголовки
+	// Карантин открытого соединения (livequar.go): lq — класс узла кандидата
+	// (≤ lqProbation — не кандидат); lqDone — исход учтён (или RST); lqRight —
+	// верно; lqLate — данные пришли после верного исхода; lqIdx — в liveState.res
+	// (-1 — нет).
+	lq              liveClass
+	lqDone, lqRight bool
+	lqLate          bool
+	lqIdx           int
 }
 
 // episodeTracker — см. заголовок файла. Все методы потокобезопасны.
@@ -394,6 +412,7 @@ type episodeTracker struct {
 	spareFresh, firstSpared bool
 	spared                  int
 	spareOut                int
+	lq                      liveState // карантин открытого соединения (livequar.go)
 }
 
 func newEpisodeTracker(p epParams, now time.Time) *episodeTracker {
@@ -516,6 +535,11 @@ func (t *episodeTracker) TakeHdrShadow() (right, wrong int) {
 
 func (t *episodeTracker) openEpisode(at time.Time, up int64) {
 	t.scoreHdr(&t.cur, false, at)
+	if c := &t.cur; !c.served {
+		// Заменяется неотвеченный кандидат: обычно уже судим вердиктом D2 (пока
+		// старший без ответа и не осуждён, новый эпизод не открывается, canOpen).
+		t.lqQuiet(c, false, at, "новый запрос", "новый запрос до срока D2")
+	}
 	if c := &t.cur; c.shadowed && !c.scored && !c.served {
 		// Заменяется эпизод с тенью: ответ на него может прийти позже — в ожидание.
 		if t.pendActive {
@@ -525,8 +549,9 @@ func (t *episodeTracker) openEpisode(at time.Time, up int64) {
 		t.pendActive, t.pendDownAt, t.pendBg, t.pendUntil = true, c.downAt, c.bigAt, c.shadowAt.Add(shadowScoreWindow)
 	}
 	t.n++
-	t.cur = episode{n: t.n, at: at, up: up, downAt: t.down, recsAt: t.rec.recs, bigAt: t.rec.big}
+	t.cur = episode{n: t.n, at: at, up: up, downAt: t.down, recsAt: t.rec.recs, bigAt: t.rec.big, lqIdx: -1}
 	t.open = true
+	t.lq.pend = t.lqEligible(at)
 	if t.n == 1 {
 		t.firstAt, t.firstDownAt, t.firstBigAt = at, t.down, t.rec.big
 		// После подтверждения или долгого простоя №1 судится как поздний (Episodes,
@@ -649,6 +674,7 @@ func (t *episodeTracker) Down(b []byte, now time.Time) {
 					e.hdrScored = true
 					t.hdrWrong++
 				}
+				t.lqServed(e, now)
 				if e.n == 1 {
 					t.firstServed = true
 				}
@@ -796,7 +822,7 @@ func (t *episodeTracker) Check(now time.Time, tcp tcpView) (verdict, time.Time) 
 	// События между TakeConfirm/TakeServed/NeedBase и этим вызовом (relay
 	// работает параллельно) не будили сторожа: их сигнал поглотил wakePend,
 	// снятый только сейчас. Будим ещё раз, чтобы они не потерялись.
-	resend := !t.killed && (t.confirmPend || t.nServed > 0 ||
+	resend := !t.killed && (t.confirmPend || t.nServed > 0 || t.lq.pend ||
 		(t.open && !t.cur.haveBase && !t.cur.served && !t.done)) && t.signal()
 	t.mu.Unlock()
 	if resend {
@@ -889,6 +915,15 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 				}
 			}
 		} else {
+			// Карантин открытого соединения: данных нет дольше lqScoreWindow — тишина
+			// была (обычно раньше решает вердикт D2 по этому запросу).
+			if e.lq > lqProbation && !e.lqDone {
+				if dl := e.at.Add(lqScoreWindow); !now.Before(dl) {
+					t.lqScore(e, lqRight, dl, "10 с")
+				} else {
+					soon(dl)
+				}
+			}
 			// D1: после запроса подтверждение не сдвинулось, был повтор, данные
 			// не подтверждены — дольше RTO + 50 мс.
 			// Для поздних D1 нет: после простоя радио (DRX/RRC) пробный повтор и
@@ -986,6 +1021,18 @@ func (t *episodeTracker) check(now time.Time, tcp tcpView) (verdict, time.Time) 
 		}
 	}
 	if have {
+		if !e.served && (best.Act == actKill || bestFlag == &e.judged) {
+			// Вердикт тишины по запросу-кандидату карантина открытого соединения
+			// (байты после запроса без RST — «неясно: короткий ответ», lqScore).
+			why := "D2"
+			switch {
+			case best.Act == actKill:
+				why = "RST"
+			case best.Kind == vD1:
+				why = "D1"
+			}
+			t.lqScore(e, lqRight, now, why)
+		}
 		if best.Act == actKill {
 			t.killed, t.kill = true, best
 			return best, time.Time{}
@@ -1056,6 +1103,9 @@ func (t *episodeTracker) TakeShadow() (right, wrong int) {
 func (t *episodeTracker) End(serverRST, serverFIN bool, now time.Time) verdict {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.open && !t.cur.served {
+		t.lqQuiet(&t.cur, serverRST || serverFIN, now, "конец", "закрыло приложение")
+	}
 	t.scoreShadow(&t.cur, serverRST || serverFIN, now)
 	t.scoreHdr(&t.cur, serverRST || serverFIN, now)
 	t.scorePend(now, serverRST || serverFIN || !now.Before(t.pendUntil))

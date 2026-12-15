@@ -59,6 +59,7 @@ type epHarness struct {
 	confirmed bool
 	stopped   bool
 	nexts     []time.Time
+	live      []epVerdictAt // вердикты LiveQuar (карантин открытого соединения)
 }
 
 func newEpHarness(p epParams, tcp func(time.Time) tcpView) *epHarness {
@@ -81,6 +82,14 @@ func (h *epHarness) wakeup(now time.Time) {
 		}
 	}
 	h.served = append(h.served, h.tr.TakeServed()...)
+	// Карантин открытого соединения — до Check, как в watchBypass.
+	if lv := h.tr.LiveQuar(now); lv.Kind == vLiveQuar {
+		h.live = append(h.live, epVerdictAt{now, lv})
+		if lv.Act == actKill {
+			h.stopped = true
+			return
+		}
+	}
 	if h.tr.NeedBase() {
 		h.tr.SetBase(h.tcp(now))
 	}
