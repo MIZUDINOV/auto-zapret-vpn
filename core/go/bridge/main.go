@@ -23,8 +23,11 @@ static inline int zv_call_owner(zv_owner_fn f, int proto, const char *src, int s
 import "C"
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"runtime/debug"
@@ -37,12 +40,14 @@ import (
 	"dev.zvpn/core/internal/bypass"
 	"dev.zvpn/core/internal/dialer"
 	"dev.zvpn/core/internal/dns"
+	"dev.zvpn/core/internal/jni"
 	"dev.zvpn/core/internal/journal"
 	"dev.zvpn/core/internal/logx"
 	"dev.zvpn/core/internal/nodehealth"
 	"dev.zvpn/core/internal/policy"
 	"dev.zvpn/core/internal/stats"
 	"dev.zvpn/core/internal/tunnel"
+	"dev.zvpn/core/internal/wg"
 )
 
 // Виртуальный DNS внутри подсети TUN (10.111.222.0/30, адрес VPN — .1).
@@ -61,6 +66,17 @@ var (
 	current   *tunnel.Tunnel
 	forwarder *dns.Forwarder
 	counters  = &stats.Counters{}
+
+	// WireGuard. Конфиг живёт дольше сеанса VPN (его присылает приложение),
+	// устройство — только пока работает туннель и режим требует сервер.
+	wgMu     sync.Mutex // порядок подъёма/замены устройства; не держать вместе с mu
+	wgConf   *wg.Config // активный конфиг (под wgMu); nil — сервера нет
+	wgText   string     // его текст — чтобы понять, сменился ли сервер
+	wgName   string     // имя сервера для журнала и UI
+	wgGen    int        // номер конфига; растёт при смене
+	wgDevGen int        // номер конфига, с которым поднято устройство
+	wgDev    atomic.Pointer[wg.Device]
+	wgErr    atomic.Pointer[string] // почему устройство не поднялось (для UI)
 )
 
 func main() {}
@@ -69,7 +85,7 @@ func cerr(err error) *C.char {
 	if err == nil {
 		return nil
 	}
-	return C.CString(err.Error())
+	return C.CString(jni.ToModified(err.Error()))
 }
 
 // zvInit вызывается один раз при загрузке: колбэки и журнал в каталоге dir.
@@ -129,7 +145,9 @@ func zvSetLogLevel(level C.int) { logx.SetLevel(logx.Level(level)) }
 // zvLog — запись Kotlin-части приложения в общий журнал.
 //
 //export zvLog
-func zvLog(level C.int, msg *C.char) { logx.Emit(logx.Level(level), "app", C.GoString(msg)) }
+func zvLog(level C.int, msg *C.char) {
+	logx.Emit(logx.Level(level), "app", jni.FromModified(C.GoString(msg))) // из GetStringUTFChars
+}
 
 func protect(fd int) bool {
 	mu.Lock()
@@ -163,10 +181,23 @@ func owner(proto policy.Proto, src, dst netip.AddrPort) string {
 //
 //export zvStart
 func zvStart(fd C.int, mtu C.int, dnsCsv *C.char, key *C.char) *C.char {
+	if err := startTunnel(int(fd), uint32(mtu), C.GoString(dnsCsv), C.GoString(key)); err != nil {
+		return cerr(err)
+	}
+	// WireGuard — после mu: сокеты устройства защищаются через protect(), который
+	// берёт mu. Ошибка подъёма не мешает VPN: она видна в zvWGStatus.
+	mu.Lock()
+	t, f := current, forwarder
+	mu.Unlock()
+	syncWG(t, f)
+	return nil
+}
+
+func startTunnel(fd int, mtu uint32, dnsCsv, key string) error {
 	mu.Lock()
 	defer mu.Unlock()
 	if current != nil {
-		return C.CString("core already running")
+		return fmt.Errorf("core already running")
 	}
 	counters = &stats.Counters{}
 	d := dialer.New(protect)
@@ -175,11 +206,11 @@ func zvStart(fd C.int, mtu C.int, dnsCsv *C.char, key *C.char) *C.char {
 		e := pol.Load()
 		return e != nil && e.Classify(policy.Input{SNI: name}).Known()
 	}
-	forwarder.SetUpstreams(dns.ParseServers(C.GoString(dnsCsv)))
-	setNetKey(C.GoString(key))
+	forwarder.SetUpstreams(dns.ParseServers(dnsCsv))
+	setNetKey(key)
 	t, err := tunnel.Start(tunnel.Config{
-		FD:       int(fd),
-		MTU:      uint32(mtu),
+		FD:       fd,
+		MTU:      mtu,
 		Dialer:   d,
 		Stats:    counters,
 		DNS:      forwarder,
@@ -189,12 +220,21 @@ func zvStart(fd C.int, mtu C.int, dnsCsv *C.char, key *C.char) *C.char {
 		Selector: selector,
 		NetKey:   currentNetKey,
 		Nodes:    nodes,
+		WG:       wgOutbound,
 	})
 	if err != nil {
 		logx.Errorf("ядро не запустилось: %v", err)
-		return cerr(err)
+		return err
 	}
 	current = t
+	return nil
+}
+
+// wgOutbound — текущее устройство WireGuard для туннеля (nil — сервера нет).
+func wgOutbound() tunnel.Outbound {
+	if d := wgDev.Load(); d != nil {
+		return d
+	}
 	return nil
 }
 
@@ -221,6 +261,14 @@ func zvNetworkChanged(dnsCsv *C.char, reset C.int, key *C.char) {
 	st.NetworkResets.Add(1)
 	st.ResetConns.Add(int64(n))
 	logx.Infof("сеть сменилась: оборвано соединений %d → приложения переподключатся через новую сеть; DNS → %v", n, ups)
+	if len(ups) == 0 {
+		return // сети нет: WireGuard обновим, когда она появится
+	}
+	if d := wgDev.Load(); d != nil {
+		d.Rebind() // UDP-сокеты сервера — через новую сеть
+	} else {
+		syncWG(t, f) // не поднялся раньше (например, не было сети) — ещё попытка
+	}
 }
 
 func setNetKey(k string) {
@@ -279,7 +327,7 @@ func zvHealth() *C.char {
 		b.WriteByte('\n')
 		b.WriteString(d)
 	}
-	return C.CString(b.String())
+	return C.CString(jni.ToModified(b.String()))
 }
 
 //export zvStop
@@ -291,6 +339,7 @@ func zvStop() {
 	if t != nil {
 		t.Close()
 	}
+	syncWG(nil, nil) // туннеля нет — устройство WireGuard не нужно
 	if selector != nil {
 		selector.Flush()
 	}
@@ -329,8 +378,12 @@ func zvConfigure(overrides *C.char, wg C.int) *C.char {
 	}
 	logx.Infof("настройки применены: %s", e.Summary())
 	mu.Lock()
-	t := current
+	t, f := current, forwarder
 	mu.Unlock()
+	// Режим мог смениться: поднять WireGuard, погасить его или переключить DNS.
+	if t != nil {
+		syncWG(t, f)
+	}
 	if t != nil {
 		t.PolicyChanged()
 		if old != nil {
@@ -346,6 +399,161 @@ func zvConfigure(overrides *C.char, wg C.int) *C.char {
 		}
 	}
 	return nil
+}
+
+// zvWGParse проверяет конфиг WireGuard (n байт UTF-8 по адресу buf) и
+// возвращает JSON wg.Result: замечания по строкам и сводку без ключей (free()).
+// Ничего не запоминает и в журнал не пишет: это проверка перед импортом.
+//
+//export zvWGParse
+func zvWGParse(buf *C.char, n C.int) *C.char {
+	b, _ := json.Marshal(wg.Check(C.GoStringN(buf, n)))
+	return C.CString(jni.ToModified(string(b)))
+}
+
+// zvWGSet задаёт активный конфиг WireGuard (n байт; n == 0 — сервера нет) и его
+// имя для журнала (nameLen байт UTF-8: эмодзи в имени не портятся). Если ядро работает и режиму нужен сервер, устройство
+// поднимается или заменяется сразу. NULL — успех, иначе текст ошибки (free()).
+//
+//export zvWGSet
+func zvWGSet(buf *C.char, n C.int, name *C.char, nameLen C.int) *C.char {
+	text, nm := C.GoStringN(buf, n), C.GoStringN(name, nameLen)
+	var cfg *wg.Config
+	if text != "" {
+		c, issues := wg.Parse(text)
+		if c == nil {
+			for _, is := range issues {
+				if is.Severity == wg.SevError {
+					return C.CString(jni.ToModified(fmt.Sprintf("конфиг «%s» не принят: строка %d: %s", nm, is.Line, is.Msg)))
+				}
+			}
+			return C.CString("конфиг не принят")
+		}
+		cfg = c
+	}
+	wgMu.Lock()
+	if text != wgText {
+		wgGen++
+	}
+	wgConf, wgText, wgName = cfg, text, nm
+	wgMu.Unlock()
+
+	mu.Lock()
+	t, f := current, forwarder
+	mu.Unlock()
+	if t == nil {
+		return nil // поднимется при zvStart
+	}
+	if err := syncWG(t, f); err != nil {
+		return C.CString(jni.ToModified(err.Error()))
+	}
+	return nil
+}
+
+// syncWG приводит устройство WireGuard в соответствие с туннелем, режимом и
+// конфигом: поднимает, заменяет (сменился сервер), гасит (режим DIRECT, нет
+// сервера, нет туннеля) и включает DNS через сервер в режиме WIREGUARD.
+// Звать без mu: подъём защищает сокеты через protect(), а тот берёт mu.
+func syncWG(t *tunnel.Tunnel, f *dns.Forwarder) error {
+	wgMu.Lock()
+	defer wgMu.Unlock()
+	mode := policy.ModeDirect
+	if e := pol.Load(); e != nil {
+		mode = e.Config().Mode
+	}
+	dev := wgDev.Load()
+	if t == nil || f == nil || wgConf == nil || mode == policy.ModeDirect {
+		wgErr.Store(nil)
+		if f != nil {
+			f.SetVia(nil)
+		}
+		if dev != nil {
+			wgDev.Store(nil)
+			dev.Close()
+		}
+		return nil
+	}
+	if dev == nil || wgDevGen != wgGen {
+		if dev != nil {
+			// Прежний сервер больше не нужен — закрываем до подъёма нового: оба
+			// конфига могут занимать один ListenPort. Его соединения переподключатся.
+			wgDev.Store(nil)
+			dev.Close()
+			n := t.ResetServer("смена сервера WireGuard")
+			logx.Infof("WireGuard: сервер сменился → оборвано соединений через прежний %d", n)
+		}
+		d, err := wg.Start(wgConf, wgName, protect, f.LookupIP)
+		if err != nil {
+			msg := err.Error()
+			wgErr.Store(&msg)
+			logx.Errorf("WireGuard: «%s» не поднят: %v — соединения через сервер не откроются", wgName, err)
+			setVia(f, mode, nil)
+			return err
+		}
+		// Пока поднимали (DNS адреса сервера — до секунд), туннель могли остановить.
+		mu.Lock()
+		alive := current == t
+		mu.Unlock()
+		if !alive {
+			d.Close()
+			return nil
+		}
+		wgErr.Store(nil)
+		wgDev.Store(d)
+		wgDevGen = wgGen
+		dev = d
+	}
+	setVia(f, mode, dev)
+	return nil
+}
+
+// setVia — DNS приложений в режиме WIREGUARD идёт только через сервер. Если
+// устройства нет (не поднялось), запросы сразу получают отказ, а не уходят
+// провайдеру: иначе DNS утекал бы мимо сервера. В AUTO DNS — как в обходе.
+func setVia(f *dns.Forwarder, mode policy.Mode, dev *wg.Device) {
+	switch {
+	case mode != policy.ModeWireGuard:
+		f.SetVia(nil)
+	case dev == nil:
+		down := func(context.Context, netip.AddrPort) (net.Conn, error) { return nil, errWGDown }
+		f.SetVia(&dns.Via{Servers: wgDNS(wgConf), DialUDP: down, DialTCP: down})
+	default:
+		f.SetVia(&dns.Via{Servers: wgDNS(wgConf), DialUDP: dev.DialUDP, DialTCP: dev.DialTCP})
+	}
+}
+
+var errWGDown = errors.New("WireGuard не поднят")
+
+// wgDNS — DNS-серверы для режима WIREGUARD: из конфига, иначе общедоступные
+// (DNS сети обычно — адрес роутера, через сервер он недоступен).
+func wgDNS(c *wg.Config) []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, a := range c.DNS {
+		out = append(out, netip.AddrPortFrom(a, 53))
+	}
+	if len(out) == 0 {
+		out = []netip.AddrPort{netip.MustParseAddrPort("1.1.1.1:53"), netip.MustParseAddrPort("8.8.8.8:53")}
+	}
+	return out
+}
+
+// zvWGStatus — JSON wg.Status для UI или пустая строка, если WireGuard не
+// поднят и ошибок нет (free()).
+//
+//export zvWGStatus
+func zvWGStatus() *C.char {
+	var st wg.Status
+	if d := wgDev.Load(); d != nil {
+		st = d.Status()
+	} else if e := wgErr.Load(); e != nil {
+		wgMu.Lock()
+		st = wg.Status{Server: wgName, HandshakeAgeSec: -1, Error: *e}
+		wgMu.Unlock()
+	} else {
+		return C.CString("")
+	}
+	b, _ := json.Marshal(st)
+	return C.CString(jni.ToModified(string(b)))
 }
 
 // zvStats возвращает JSON со счётчиками (free()).
@@ -378,7 +586,7 @@ func zvJournal(since C.ulonglong, max C.int) *C.char {
 	for _, e := range j.Since(uint64(since), int(max)) {
 		fmt.Fprintf(&b, "%d\t%d\t%d\t%s\t%s\n", e.Seq, e.Time.UnixMilli(), e.Level, e.Src, e.Msg)
 	}
-	return C.CString(b.String())
+	return C.CString(jni.ToModified(b.String()))
 }
 
 // zvJournalFiles сбрасывает буфер на диск и возвращает пути файлов журнала

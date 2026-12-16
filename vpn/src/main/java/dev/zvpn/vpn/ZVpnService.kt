@@ -68,10 +68,19 @@ class ZVpnService : VpnService() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentTitle("ZVPN работает")
-            .setContentText("Напрямую, без обхода (этап 1)")
+            .setContentText(notificationText())
             .setOngoing(true)
             .setContentIntent(launch)
             .build()
+    }
+
+    private fun notificationText(): String {
+        val server = VpnController.wireGuard.value.active?.name
+        return when (VpnController.mode.value) {
+            VpnMode.DIRECT -> "Обход: напрямую через провайдера"
+            VpnMode.WIREGUARD -> "Через сервер WireGuard${server?.let { " «$it»" }.orEmpty()}"
+            VpnMode.AUTO -> "Авто: обход, остальное через ${server?.let { "«$it»" } ?: "сервер"}"
+        }
     }
 
     companion object {

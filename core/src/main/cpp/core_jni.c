@@ -274,3 +274,51 @@ Java_dev_zvpn_core_NativeCore_nativeHealth(JNIEnv *env, jclass clazz) {
     (void) clazz;
     return take_string(env, zvHealth());
 }
+
+/* Конфиг WireGuard — байтами, а не jstring: GetStringUTFChars отдаёт
+ * «modified UTF-8», который портит эмодзи и скрывает, что файл не текстовый. */
+ZV_EXPORT JNIEXPORT jstring JNICALL
+Java_dev_zvpn_core_NativeCore_nativeWgParse(JNIEnv *env, jclass clazz, jbyteArray conf) {
+    (void) clazz;
+    jsize n = (*env)->GetArrayLength(env, conf);
+    if (n == 0) return take_string(env, zvWGParse(NULL, 0));
+    jbyte *b = (*env)->GetByteArrayElements(env, conf, NULL);
+    if (b == NULL) return NULL; /* OutOfMemoryError уже брошен */
+    char *res = zvWGParse((char *) b, n);
+    (*env)->ReleaseByteArrayElements(env, conf, b, JNI_ABORT);
+    return take_string(env, res);
+}
+
+/* Возвращает null при успехе или текст ошибки. Пустой массив — сервера нет. */
+ZV_EXPORT JNIEXPORT jstring JNICALL
+Java_dev_zvpn_core_NativeCore_nativeWgSet(JNIEnv *env, jclass clazz, jbyteArray conf, jbyteArray name) {
+    (void) clazz;
+    jsize n = (*env)->GetArrayLength(env, conf);
+    /* Пустой массив — «сервера нет»; элементы пустого массива JVM может не отдать. */
+    jbyte *b = NULL;
+    if (n > 0) {
+        b = (*env)->GetByteArrayElements(env, conf, NULL);
+        if (b == NULL) return (*env)->NewStringUTF(env, "нет памяти для конфига");
+    }
+    /* Имя — тоже байтами UTF-8: GetStringUTFChars испортил бы эмодзи. */
+    jsize nl = (*env)->GetArrayLength(env, name);
+    jbyte *nm = NULL;
+    if (nl > 0) {
+        nm = (*env)->GetByteArrayElements(env, name, NULL);
+        if (nm == NULL) {
+            if (b != NULL) (*env)->ReleaseByteArrayElements(env, conf, b, JNI_ABORT);
+            return (*env)->NewStringUTF(env, "нет памяти для имени сервера");
+        }
+    }
+    char *err = zvWGSet((char *) b, n, (char *) nm, nl);
+    if (nm != NULL) (*env)->ReleaseByteArrayElements(env, name, nm, JNI_ABORT);
+    /* JNI_ABORT: копию с ключом не возвращаем в Java-массив. */
+    if (b != NULL) (*env)->ReleaseByteArrayElements(env, conf, b, JNI_ABORT);
+    return take_string(env, err);
+}
+
+ZV_EXPORT JNIEXPORT jstring JNICALL
+Java_dev_zvpn_core_NativeCore_nativeWgStatus(JNIEnv *env, jclass clazz) {
+    (void) clazz;
+    return take_string(env, zvWGStatus());
+}

@@ -138,6 +138,24 @@ object NativeCore {
     fun configure(overridesJson: String, wireGuardAvailable: Boolean = false): String? =
         nativeConfigure(overridesJson, wireGuardAvailable)
 
+    /**
+     * Проверка конфига WireGuard перед импортом: замечания по строкам и сводка без ключей.
+     * Байты, а не строка: ядро само поймёт, что файл не текстовый. Работает без запущенного VPN.
+     */
+    fun parseWireGuard(conf: ByteArray): WgParseResult = WgParseResult.parse(nativeWgParse(conf))
+
+    /**
+     * Активный конфиг WireGuard (null — сервера нет) и его имя для журнала.
+     * Если ядро работает и режиму нужен сервер, устройство поднимается или
+     * заменяется сразу (может блокировать на время DNS-запроса адреса сервера).
+     * Возвращает null или текст ошибки.
+     */
+    fun setWireGuard(conf: ByteArray?, name: String): String? =
+        nativeWgSet(conf ?: ByteArray(0), name.toByteArray(Charsets.UTF_8))
+
+    /** Состояние WireGuard или null, если устройство не поднято и ошибок нет. */
+    fun wireGuardStatus(): WgStatus? = WgStatus.parse(nativeWgStatus())
+
     /** Останавливает ядро: обрывает соединения и закрывает TUN-fd. Блокирует до ~3 с. */
     fun stop() = nativeStop()
 
@@ -179,6 +197,9 @@ object NativeCore {
     @JvmStatic private external fun nativeJournal(since: Long, max: Int): String
     @JvmStatic private external fun nativeJournalFiles(): String
     @JvmStatic private external fun nativeHealth(): String
+    @JvmStatic private external fun nativeWgParse(conf: ByteArray): String
+    @JvmStatic private external fun nativeWgSet(conf: ByteArray, name: ByteArray): String?
+    @JvmStatic private external fun nativeWgStatus(): String
 }
 
 /** Короткие функции записи в общий журнал из Kotlin-кода. */

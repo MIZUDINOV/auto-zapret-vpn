@@ -54,7 +54,21 @@ type Forwarder struct {
 	// сразу спрашиваем через DoH, не тратя время на отказ сети и перехваченный
 	// 1.1.1.1:53 (Tele2: цепочка занимала до ~2 с).
 	refusing atomic.Bool
+
+	via atomic.Pointer[Via]
 }
+
+// Via — DNS через сервер (режим WIREGUARD): запросы приложений идут к Servers
+// через туннель, без DNS сети, запасных и DoH, — ни один запрос не уходит мимо
+// сервера, а подменённые провайдером ответы не ломают сайты.
+type Via struct {
+	Servers []netip.AddrPort
+	DialUDP func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
+	DialTCP func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
+}
+
+// SetVia включает DNS через сервер (nil — обычный путь через DNS сети).
+func (f *Forwarder) SetVia(v *Via) { f.via.Store(v) }
 
 func NewForwarder(d *dialer.Dialer, st *stats.Counters) *Forwarder {
 	f := &Forwarder{dial: d, st: st, names: NewNames(4096)}
@@ -109,11 +123,20 @@ func (f *Forwarder) order() []netip.AddrPort {
 // (медленный, но живой DNS не теряется), через hedgeStep параллельно уходит
 // повтор и запросы к остальным серверам сети, через 2·hedgeStep — к запасным.
 func (f *Forwarder) Exchange(ctx context.Context, q []byte) ([]byte, error) {
+	return f.exchange(ctx, q, true)
+}
+
+// exchange — Exchange; useVia == false — всегда через DNS сети, даже в режиме
+// WIREGUARD (адрес самого сервера через сервер не узнать).
+func (f *Forwarder) exchange(ctx context.Context, q []byte, useVia bool) ([]byte, error) {
 	if len(q) < 12 {
 		return nil, errors.New("short query")
 	}
 	f.st.DNSQueries.Add(1)
 	f.countType(q)
+	if v := f.via.Load(); v != nil && useVia {
+		return f.exchangeVia(ctx, v, q)
+	}
 	ups := f.order()
 	if len(ups) == 0 {
 		f.st.DNSFailures.Add(1)
@@ -167,7 +190,7 @@ func (f *Forwarder) Exchange(ctx context.Context, q []byte) ([]byte, error) {
 					return
 				}
 			}
-			resp, err := f.exchangeOne(ctx, tr.up, q)
+			resp, err := f.exchangeOne(ctx, f.dial.DialUDP, tr.up, q)
 			results <- result{resp, tr.up, err}
 		}()
 	}
@@ -216,7 +239,7 @@ func (f *Forwarder) viaFallback(ctx context.Context, q []byte) []byte {
 	ctx, cancel := context.WithTimeout(ctx, 2*hedgeStep)
 	defer cancel()
 	for _, fb := range Fallback {
-		resp, err := f.exchangeOne(ctx, fb, q)
+		resp, err := f.exchangeOne(ctx, f.dial.DialUDP, fb, q)
 		if err != nil {
 			continue
 		}
@@ -350,8 +373,59 @@ func (f *Forwarder) prefer(up netip.AddrPort) {
 	}
 }
 
-func (f *Forwarder) exchangeOne(ctx context.Context, up netip.AddrPort, q []byte) ([]byte, error) {
-	c, err := f.dial.DialUDP(ctx, up)
+// exchangeVia — запрос через сервер: серверы DNS по очереди с подстраховкой
+// (следующий — через hedgeStep), первый ответ побеждает.
+func (f *Forwarder) exchangeVia(ctx context.Context, v *Via, q []byte) ([]byte, error) {
+	if len(v.Servers) == 0 {
+		f.st.DNSFailures.Add(1)
+		return nil, ErrNoUpstream
+	}
+	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
+	defer cancel()
+	type result struct {
+		resp []byte
+		err  error
+	}
+	results := make(chan result, len(v.Servers))
+	for i, up := range v.Servers {
+		go func() {
+			if i > 0 {
+				timer := time.NewTimer(time.Duration(i) * hedgeStep)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					results <- result{err: ctx.Err()}
+					return
+				}
+			}
+			resp, err := f.exchangeOne(ctx, v.DialUDP, up, q)
+			if err != nil {
+				err = fmt.Errorf("%s через сервер: %w", up.Addr(), err)
+			}
+			results <- result{resp, err}
+		}()
+	}
+	var lastErr error
+	for range v.Servers {
+		r := <-results
+		if r.err == nil {
+			f.learn(r.resp)
+			return r.resp, nil
+		}
+		if lastErr == nil || !errors.Is(r.err, context.Canceled) {
+			lastErr = r.err
+		}
+	}
+	f.st.DNSFailures.Add(1)
+	logx.Every("dns-via-fail", time.Minute, logx.Warn, "DNS через сервер WireGuard не ответил: %v", lastErr)
+	return nil, lastErr
+}
+
+// exchangeOne — запрос к одному серверу через dial (напрямую через сеть —
+// f.dial.DialUDP, через сервер — Via.DialUDP).
+func (f *Forwarder) exchangeOne(ctx context.Context, dial func(context.Context, netip.AddrPort) (net.Conn, error), up netip.AddrPort, q []byte) ([]byte, error) {
+	c, err := dial(ctx, up)
 	if err != nil {
 		return nil, err
 	}
@@ -503,6 +577,16 @@ func (f *Forwarder) countType(q []byte) {
 // DialTCP — соединение с DNS-сервером сети для DNS через TCP (порт 53).
 func (f *Forwarder) DialTCP(ctx context.Context) (net.Conn, netip.AddrPort, error) {
 	var lastErr error = ErrNoUpstream
+	if v := f.via.Load(); v != nil {
+		for _, up := range v.Servers {
+			c, err := v.DialTCP(ctx, up)
+			if err == nil {
+				return c, up, nil
+			}
+			lastErr = err
+		}
+		return nil, netip.AddrPort{}, lastErr
+	}
 	for _, up := range f.order() {
 		c, err := f.dial.DialTCP(ctx, up)
 		if err == nil {

@@ -65,6 +65,17 @@ internal object CoreSession {
         }
     }
 
+    /**
+     * Сменились режим или сервер WireGuard: передать ядру. В той же очереди, что
+     * запуск и остановка, — чтобы не пересечься с ними и не держать главный поток
+     * (подъём WireGuard ждёт DNS-ответа об адресе сервера).
+     */
+    fun reconfigure() {
+        queue.launch {
+            VpnController.applyToCore()?.let { Journal.w("настройки WireGuard/режима не применены: $it") }
+        }
+    }
+
     /** Сервис уничтожается системой: ядро, если оно его, тоже останавливаем. */
     fun serviceDestroyed(service: ZVpnService) {
         queue.launch { if (owner === service) doStop("сервис уничтожен системой") }
@@ -78,8 +89,12 @@ internal object CoreSession {
         VpnController.update(VpnStatus.Starting)
         val cm = service.getSystemService(ConnectivityManager::class.java)
         val underlying = cm.activeNetwork?.takeIf { isPhysical(cm, it) }
+        val server = VpnController.wireGuard.value.active
         Journal.i("── сессия: ${deviceInfo(service)}; режим ${VpnController.mode.value}; " +
+            "сервер WireGuard ${server?.let { "«${it.name}» (${it.endpoint})" } ?: "не выбран"}; " +
             "сеть ${underlying?.let { describe(service, cm, it) } ?: "не определена"}")
+        // Режим и конфиг — до запуска: ядро поднимет WireGuard сразу при старте.
+        VpnController.applyToCore()?.let { Journal.w("настройки WireGuard/режима не применены: $it") }
 
         val dns = dnsServers(cm, underlying)
         val netKey = NetworkKeys.of(service, cm, underlying)
@@ -115,7 +130,7 @@ internal object CoreSession {
         statsJob = startStatsPolling()
 
         VpnController.update(VpnStatus.Running(System.currentTimeMillis()))
-        Journal.i("VPN работает: весь трафик напрямую через текущую сеть (этап 1, без обхода), DNS сети $dns")
+        Journal.i("VPN работает: режим ${VpnController.mode.value}, DNS сети $dns")
     }
 
     private fun onNetwork(service: ZVpnService, cm: ConnectivityManager, net: Network?, desc: String) {
@@ -190,7 +205,8 @@ internal object CoreSession {
                     down = ((s.bytesDown - p.bytesDown) / dt).toLong().coerceAtLeast(0)
                     up = ((s.bytesUp - p.bytesUp) / dt).toLong().coerceAtLeast(0)
                 }
-                VpnController.updateTraffic(Traffic(s, downPerSec = down, upPerSec = up, atNanos = now))
+                val wg = NativeCore.wireGuardStatus()
+                VpnController.updateTraffic(Traffic(s, downPerSec = down, upPerSec = up, atNanos = now, wg = wg))
                 prev = s
                 prevAt = now
                 delay(1000)

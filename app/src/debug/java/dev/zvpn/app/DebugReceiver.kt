@@ -39,8 +39,10 @@ class DebugReceiver : BroadcastReceiver() {
                 .forEach { Journal.i("здоровье узлов: $it") }
         }
         intent.getStringExtra("overrides")?.let { json ->
-            val err = NativeCore.configure(json)
-            Journal.i(if (err == null) "отладка: правки настроек применены" else "отладка: правки отклонены: $err")
+            // Через контроллер: в очереди ядра (не в главном потоке) и с выбранным
+            // пользователем режимом; правки живут до перезапуска приложения.
+            val err = VpnController.debugConfigure(json)
+            Journal.i(if (err == null) "отладка: правки настроек переданы ядру" else "отладка: правки не разобраны: $err")
         }
     }
 }

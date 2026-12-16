@@ -13,11 +13,13 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import dev.zvpn.vpn.VpnMode
@@ -73,9 +75,18 @@ fun ModeRow(mode: VpnMode, enabled: Boolean, onClick: () -> Unit, modifier: Modi
     }
 }
 
-/** Модальный лист выбора режима с описанием каждого режима. */
+/**
+ * Модальный лист выбора режима с описанием каждого режима.
+ * Без активного сервера режимы, которым он нужен, недоступны, а под ними — «Добавить сервер».
+ */
 @Composable
-fun ModePickerSheet(current: VpnMode, onSelect: (VpnMode) -> Unit, onDismiss: () -> Unit) {
+fun ModePickerSheet(
+    current: VpnMode,
+    hasServer: Boolean,
+    onSelect: (VpnMode) -> Unit,
+    onAddServer: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
@@ -91,11 +102,13 @@ fun ModePickerSheet(current: VpnMode, onSelect: (VpnMode) -> Unit, onDismiss: ()
             )
             VpnMode.entries.forEach { m ->
                 val info = m.info()
+                val available = !m.needsServer || hasServer
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .selectable(
                             selected = m == current,
+                            enabled = available,
                             role = Role.RadioButton,
                             onClick = {
                                 onSelect(m)
@@ -105,9 +118,16 @@ fun ModePickerSheet(current: VpnMode, onSelect: (VpnMode) -> Unit, onDismiss: ()
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    RadioButton(selected = m == current, onClick = null, modifier = Modifier.padding(8.dp))
+                    RadioButton(
+                        selected = m == current,
+                        onClick = null,
+                        enabled = available,
+                        modifier = Modifier.padding(8.dp),
+                    )
                     Column(
-                        Modifier.padding(start = 8.dp, top = 6.dp),
+                        Modifier
+                            .padding(start = 8.dp, top = 6.dp)
+                            .alpha(if (available) 1f else 0.5f),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(info.title, style = MaterialTheme.typography.titleMedium)
@@ -116,8 +136,23 @@ fun ModePickerSheet(current: VpnMode, onSelect: (VpnMode) -> Unit, onDismiss: ()
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        if (!available) {
+                            Text(
+                                "Нужен сервер WireGuard",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                 }
+            }
+            if (!hasServer) {
+                TextButton(
+                    onClick = {
+                        scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss(); onAddServer() }
+                    },
+                    modifier = Modifier.padding(start = 64.dp),
+                ) { Text("Добавить сервер WireGuard") }
             }
         }
     }

@@ -27,25 +27,32 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.zvpn.core.NativeCore
 import dev.zvpn.vpn.Traffic
 import dev.zvpn.vpn.VpnController
+import dev.zvpn.vpn.VpnMode
 import dev.zvpn.vpn.VpnStatus
+import dev.zvpn.vpn.WgConnection
+import dev.zvpn.vpn.WgServer
 
 /**
  * Единственный экран приложения (по ТЗ).
- * Сверху статус; слайдер включения и выбор режима — ниже центра, под большой палец;
- * внизу импорт WireGuard-конфига, журнал и сведения о ядре.
+ * Сверху статус; слайдер включения, режим и сервер WireGuard — ниже центра, под
+ * большой палец; внизу журнал и сведения о ядре.
  */
 @Composable
 fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: () -> Unit) {
     val status by VpnController.status.collectAsStateWithLifecycle()
     val mode by VpnController.mode.collectAsStateWithLifecycle()
     val traffic by VpnController.traffic.collectAsStateWithLifecycle()
+    val wg by VpnController.wireGuard.collectAsStateWithLifecycle()
     val coreInfo = remember { NativeCore.version to NativeCore.probeKernel() }
     var modeSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var serversOpen by rememberSaveable { mutableStateOf(false) }
+    var addServerOpen by rememberSaveable { mutableStateOf(false) }
     var journalOpen by rememberSaveable { mutableStateOf(false) }
 
     val loading = status is VpnStatus.Starting
     val active = status is VpnStatus.Running || loading
     val canChangeMode = status is VpnStatus.Stopped || status is VpnStatus.Error
+    val conn = WgConnection.of(status, mode, traffic?.wg)
 
     Scaffold(topBar = { TopAppBar(title = { Text("ZVPN") }) }) { padding ->
         Column(
@@ -54,7 +61,7 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            StatusCard(status, traffic)
+            StatusCard(status, mode, wg.active, conn, traffic)
 
             // Слайдер и режим опущены ниже центра экрана.
             Spacer(Modifier.weight(1f))
@@ -67,16 +74,17 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
             )
             Spacer(Modifier.height(12.dp))
             ModeRow(mode = mode, enabled = canChangeMode, onClick = { modeSheetOpen = true })
+            Spacer(Modifier.height(8.dp))
+            ServerRow(
+                server = wg.active,
+                conn = conn,
+                onClick = { if (wg.servers.isEmpty()) addServerOpen = true else serversOpen = true },
+            )
 
             Spacer(Modifier.weight(0.4f))
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = {}, enabled = false, modifier = Modifier.weight(1f)) {
-                    Text("Импорт WG")
-                }
-                OutlinedButton(onClick = { journalOpen = true }, modifier = Modifier.weight(1f)) {
-                    Text("Журнал")
-                }
+            OutlinedButton(onClick = { journalOpen = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("Журнал")
             }
             Spacer(Modifier.height(8.dp))
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
@@ -95,9 +103,17 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
     if (modeSheetOpen) {
         ModePickerSheet(
             current = mode,
+            hasServer = wg.active != null,
             onSelect = VpnController::setMode,
+            onAddServer = { addServerOpen = true },
             onDismiss = { modeSheetOpen = false },
         )
+    }
+    if (serversOpen) {
+        ServersSheet(state = wg, activeConn = conn, onAdd = { addServerOpen = true }, onDismiss = { serversOpen = false })
+    }
+    if (addServerOpen) {
+        AddServerDialog(onDismiss = { addServerOpen = false })
     }
     if (journalOpen) {
         JournalSheet(onShare = onShareJournal, onDismiss = { journalOpen = false })
@@ -105,11 +121,11 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
 }
 
 @Composable
-private fun StatusCard(status: VpnStatus, traffic: Traffic?) {
+private fun StatusCard(status: VpnStatus, mode: VpnMode, server: WgServer?, conn: WgConnection, traffic: Traffic?) {
     val (title, subtitle) = when (status) {
         VpnStatus.Stopped -> "Отключено" to "VPN не активен"
         VpnStatus.Starting -> "Подключение…" to "Запуск ядра"
-        is VpnStatus.Running -> "Подключено" to "Напрямую, без обхода (этап 1)"
+        is VpnStatus.Running -> "Подключено" to routeText(mode, server)
         is VpnStatus.Error -> "Ошибка" to status.message
     }
     val container = when (status) {
@@ -124,10 +140,23 @@ private fun StatusCard(status: VpnStatus, traffic: Traffic?) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(title, style = MaterialTheme.typography.headlineMedium)
             Text(subtitle, style = MaterialTheme.typography.bodyMedium)
+            if (status is VpnStatus.Running && mode.needsServer && server != null) {
+                WgConnectionLine(conn, Modifier.padding(top = 4.dp))
+            }
             if (status is VpnStatus.Running && traffic != null) TrafficInfo(traffic)
         }
     }
 }
+
+private fun routeText(mode: VpnMode, server: WgServer?): String {
+    val name = server?.let { "«${it.name}»" } ?: "сервер"
+    return when (mode) {
+        VpnMode.DIRECT -> "Обход: напрямую через провайдера"
+        VpnMode.WIREGUARD -> "Весь трафик через $name"
+        VpnMode.AUTO -> "Авто: YouTube и Instagram с обходом, остальное через $name"
+    }
+}
+
 
 /** Скорость считает сервис (раз в секунду), здесь только показ. */
 @Composable

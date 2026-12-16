@@ -8,6 +8,7 @@ package tunnel
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -67,18 +68,36 @@ type Config struct {
 	// NetKey — ключ текущей сети для кэша стратегий.
 	NetKey func() string
 	Nodes  *nodehealth.Store // здоровье узлов (этап 2); nil — без него
+	// WG — путь «через сервер» (устройство WireGuard) на момент вызова; nil или
+	// вернул nil — сервера нет, соединения с маршрутом OutWG получают отказ.
+	// Функция, а не значение: сервер меняется на ходу без перезапуска туннеля.
+	WG func() Outbound
+}
+
+// Outbound — исходящие соединения через сервер (wg.Device).
+type Outbound interface {
+	DialTCP(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
+	DialUDP(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
+}
+
+func (t *Tunnel) wgOut() Outbound {
+	if t.cfg.WG == nil {
+		return nil
+	}
+	return t.cfg.WG()
 }
 
 // session — одно соединение приложения; реестр нужен, чтобы оборвать все
 // соединения при смене сети, а позже — для поиска зависших.
 type session struct {
-	proto   string
-	dst     netip.AddrPort
-	start   time.Time
-	flow    relay.Flow
-	reset   atomic.Pointer[string] // причина принудительного обрыва
-	service atomic.Pointer[string] // id сервиса по последней метке (для сброса по сервису)
-	abort   func()
+	proto     string
+	dst       netip.AddrPort
+	start     time.Time
+	flow      relay.Flow
+	reset     atomic.Pointer[string] // причина принудительного обрыва
+	service   atomic.Pointer[string] // id сервиса по последней метке (для сброса по сервису)
+	viaServer atomic.Bool            // соединение идёт через сервер WireGuard (для ResetServer)
+	abort     func()
 }
 
 type Tunnel struct {

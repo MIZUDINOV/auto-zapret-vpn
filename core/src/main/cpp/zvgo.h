@@ -34,4 +34,11 @@ extern char *zvJournal(unsigned long long since, int max);   /* seq\tms\tlevel\t
 extern char *zvJournalFiles(void);                           /* пути через \n */
 extern char *zvHealth(void);                                 /* узлы текущей сети, строки через \n */
 
+/* WireGuard. Конфиг — n байт UTF-8 (не C-строка: в файле может оказаться что угодно). */
+extern char *zvWGParse(char *buf, int n); /* JSON: замечания и сводка без ключей */
+/* Активный конфиг (n == 0 — сервера нет) и имя сервера (nameLen байт UTF-8).
+ * NULL — успех, иначе текст ошибки. */
+extern char *zvWGSet(char *buf, int n, char *name, int nameLen);
+extern char *zvWGStatus(void); /* JSON или "" — не поднят */
+
 #endif

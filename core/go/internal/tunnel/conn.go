@@ -43,8 +43,13 @@ const (
 	ownerSlots = 16
 )
 
-// errWGNotReady — маршрут «через сервер» до этапа 5 (WireGuard).
-var errWGNotReady = errors.New("WireGuard ещё не реализован")
+// errWGNotReady — маршрут «через сервер», а устройства WireGuard нет (сервер
+// не выбран, не поднялся или режим DIRECT).
+var errWGNotReady = errors.New("WireGuard не поднят")
+
+// wgDialTimeout — как connectTimeout прямого dialer: туннель без таймаута
+// ждал бы TCP SYN до бесконечности, если сервер не отвечает.
+const wgDialTimeout = 10 * time.Second
 
 // srcOf — адрес приложения (для стека он «удалённый»).
 func srcOf(id stack.TransportEndpointID) netip.AddrPort {
@@ -114,9 +119,27 @@ func (t *Tunnel) dnsInput(dst netip.AddrPort, buf []string) policy.Input {
 // dial открывает исходящее соединение по выбранному маршруту.
 func (t *Tunnel) dial(out policy.Outbound, dst netip.AddrPort) (net.Conn, error) {
 	if out == policy.OutWG {
-		return nil, errWGNotReady
+		wg := t.wgOut()
+		if wg == nil {
+			return nil, errWGNotReady
+		}
+		ctx, cancel := context.WithTimeout(t.ctx, wgDialTimeout)
+		defer cancel()
+		return wg.DialTCP(ctx, dst)
 	}
 	return t.cfg.Dialer.DialTCP(t.ctx, dst)
+}
+
+// dialUDP — «подключённый» UDP-сокет по выбранному маршруту.
+func (t *Tunnel) dialUDP(out policy.Outbound, dst netip.AddrPort) (net.Conn, error) {
+	if out == policy.OutWG {
+		wg := t.wgOut()
+		if wg == nil {
+			return nil, errWGNotReady
+		}
+		return wg.DialUDP(t.ctx, dst)
+	}
+	return t.cfg.Dialer.DialUDP(t.ctx, dst)
 }
 
 // counters — общие счётчики байт для маршрута.
@@ -189,7 +212,8 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	// Здоровье узлов: видеоузел в карантине — RST без подключения, чтобы
 	// приложение быстрее ушло на запасной узел (этап 2; по умолчанию — тень).
 	var nc nodeCtx
-	if t.admitNode(&nc, pol, in, label, dec, dst) {
+	// Через сервер здоровье узлов не касается: оно про путь через провайдера.
+	if out != policy.OutWG && t.admitNode(&nc, pol, in, label, dec, dst) {
 		r.Complete(true)
 		return
 	}
@@ -232,6 +256,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	bctx, bcancel := context.WithCancel(t.ctx)
 	defer bcancel()
 	sess := &session{proto: "tcp", dst: dst, start: start}
+	sess.viaServer.Store(out == policy.OutWG)
 	sess.abort = func() {
 		bcancel()
 		relay.Abort(client)
@@ -305,11 +330,41 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		sess.abort()
 		return
 	}
+	// Маршрут выбран до SNI — по DNS. Если полная метка требует другого пути
+	// (режим AUTO: сервис с обходом за адресом без имени в нашем DNS или наоборот),
+	// переподключаемся, пока сервер ничего не прислал: первый пакет приложения
+	// ещё у нас и уйдёт уже по правильному пути.
+	if (dec.Out == policy.OutWG) != (out == policy.OutWG) {
+		want := dec.Out
+		if len(serverFirst) > 0 {
+			logx.Infof("tcp [%s] %s: по SNI маршрут %s, но сервер уже ответил по пути %s — оставляем", who(label, in.App), dst, want, out)
+		} else {
+			nr, err := t.dial(want, dst)
+			if err != nil {
+				reason := st.DialError(err)
+				logx.Every("tcp-reroute-fail "+reason+" "+t.groupKey(dst), dialLogEvery, logx.Info,
+					"tcp [%s] %s: по SNI маршрут %s, но не подключается (%s) → RST приложению", who(label, in.App), dst, want, reason)
+				sess.abort()
+				return
+			}
+			old := remote
+			remote = nr
+			box.Store(remote)
+			old.Close()
+			logx.Debugf("tcp [%s] %s: маршрут уточнён по SNI: %s → %s", who(label, in.App), dst, out, want)
+			if want == policy.OutWG {
+				t.nodeEnd(&nc) // здоровье узлов — только для пути через провайдера
+				nc = nodeCtx{}
+			}
+			out = want
+			sess.viaServer.Store(out == policy.OutWG)
+		}
+	}
 	var bypassInfo string
 	var bypassKey bypass.Key
 	var winner string
 	// Обход — только для целого ClientHello: недочитанный сервер всё равно не примет.
-	if dec.Bypass && first.Kind == sniff.KindTLS && first.Host != "" && first.Hello.Complete && !first.Incomplete &&
+	if dec.Bypass && out != policy.OutWG && first.Kind == sniff.KindTLS && first.Host != "" && first.Hello.Complete && !first.Incomplete &&
 		len(serverFirst) == 0 && t.cfg.Selector != nil {
 		bypassKey = bypass.Key{Net: t.netKey(), Service: label.Service, Group: label.Group}
 		nr, pending, info, win, ok := t.runBypass(bctx, pol, bypassKey, first, label, in.App, dst, remote, box)
@@ -713,7 +768,8 @@ func (t *Tunnel) udpRefuse(label policy.Label, app string, dst netip.AddrPort, a
 }
 
 // udpVerdict — нужно ли отказать потоку по решению: (действие, это блокировка).
-func udpVerdict(pol *policy.Engine, in policy.Input, label policy.Label, dec policy.Decision) (udpAction, bool) {
+// wgUp — устройство WireGuard поднято (иначе поток «через сервер» отклоняется).
+func udpVerdict(pol *policy.Engine, in policy.Input, label policy.Label, dec policy.Decision, wgUp bool) (udpAction, bool) {
 	switch {
 	case dec.Out == policy.OutBlock && pol.Certain(in, label, false):
 		return udpReject, true
@@ -723,8 +779,8 @@ func udpVerdict(pol *policy.Engine, in policy.Input, label policy.Label, dec pol
 		return udpReject, false
 	case dec.QUIC == policy.QUICDrop:
 		return udpDrop, false
-	case dec.Out == policy.OutWG:
-		// Сервера пока нет (этап 5): отказ ICMP, чтобы приложение не ждало.
+	case dec.Out == policy.OutWG && !wgUp:
+		// Сервера нет: отказ ICMP, чтобы приложение не ждало.
 		return udpReject, false
 	}
 	return 0, false
@@ -736,7 +792,7 @@ const quicNodeID = "quic"
 // udpVerdictFor — udpVerdict плюс QUIC с подделкой к узлу, где он недавно
 // замерзал или молчал: отказ ICMP, чтобы приложение сразу шло на TCP.
 func (t *Tunnel) udpVerdictFor(pol *policy.Engine, in policy.Input, label policy.Label, dec policy.Decision, dst netip.AddrPort) (udpAction, bool) {
-	if a, block := udpVerdict(pol, in, label, dec); a != 0 {
+	if a, block := udpVerdict(pol, in, label, dec, t.wgOut() != nil); a != 0 {
 		return a, block
 	}
 	if dec.QUIC == policy.QUICFake && dst.Port() == 443 && t.nodeIsBad(t.netKey(), dst, quicNodeID) {
@@ -831,7 +887,7 @@ func (t *Tunnel) handleUDP(r *udp.ForwarderRequest) bool {
 			}
 		}
 
-		remote, err := t.cfg.Dialer.DialUDP(t.ctx, dst)
+		remote, err := t.dialUDP(dec.Out, dst)
 		if err != nil {
 			reason := st.DialError(err)
 			if reason != "canceled" {
@@ -841,7 +897,7 @@ func (t *Tunnel) handleUDP(r *udp.ForwarderRequest) bool {
 			client.Close()
 			return
 		}
-		if dec.QUIC == policy.QUICFake && dst.Port() == 443 {
+		if dec.QUIC == policy.QUICFake && dst.Port() == 443 && dec.Out != policy.OutWG {
 			// Подделки — прямо в исходящий сокет, до первого пакета приложения
 			// (он ещё лежит в очереди и уйдёт из relay).
 			for range udpFakes {
@@ -851,6 +907,7 @@ func (t *Tunnel) handleUDP(r *udp.ForwarderRequest) bool {
 		}
 		sess := &session{proto: "udp", dst: dst, start: start}
 		sess.setService(label)
+		sess.viaServer.Store(dec.Out == policy.OutWG)
 		sess.abort = func() { client.Close(); remote.Close() }
 		if !t.track(sess) {
 			sess.abort()
@@ -858,13 +915,13 @@ func (t *Tunnel) handleUDP(r *udp.ForwarderRequest) bool {
 		}
 		defer t.untrack(sess)
 
-		up, down := t.counters(policy.OutDirect)
+		up, down := t.counters(dec.Out)
 		st.UDPTotal.Add(1)
 		st.UDPActive.Add(1)
 		watchDone := make(chan struct{})
 		if dst.Port() == 443 {
 			var onBad func(string)
-			if dec.QUIC == policy.QUICFake {
+			if dec.QUIC == policy.QUICFake && dec.Out != policy.OutWG { // через сервер подделок нет
 				nk := t.netKey()
 				onBad = func(why string) {
 					// QUIC к этому узлу не работает: 10 минут отказываем (ICMP) —
@@ -1016,6 +1073,24 @@ func (t *Tunnel) ResetServices(ids []string, reason string) int {
 	var list []*session
 	for s := range t.sessions {
 		if p := s.service.Load(); p != nil && slices.Contains(ids, *p) {
+			list = append(list, s)
+		}
+	}
+	t.mu.Unlock()
+	for _, s := range list {
+		s.reset.Store(&reason)
+		s.abort()
+	}
+	return len(list)
+}
+
+// ResetServer обрывает соединения, идущие через сервер WireGuard (сервер сменился
+// или отключён): приложения переподключатся через новый. Обход не трогаем.
+func (t *Tunnel) ResetServer(reason string) int {
+	t.mu.Lock()
+	var list []*session
+	for s := range t.sessions {
+		if s.viaServer.Load() {
 			list = append(list, s)
 		}
 	}
