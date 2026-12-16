@@ -79,6 +79,15 @@ type Counters struct {
 	QUICFallback         atomic.Int64 // QUIC с подделкой не работал → узлу отказ, откат на TCP
 	BypassFallbackGlobal atomic.Int64 // стратегии группы неприменимы → общие без подделки
 
+	// Режим AUTO: переход с обхода на сервер (WireGuard).
+	AutoFallbackConns atomic.Int64 // соединение переведено на сервер внутри себя (незаметно для приложения)
+	AutoFallbackOn    atomic.Int64 // группа перешла на сервер для новых соединений
+	AutoFallbackOff   atomic.Int64 // обход снова подтверждён → группа снова напрямую
+	AutoSpareDials    atomic.Int64 // запасных соединений через сервер открыто заранее
+	AutoSpareUsed     atomic.Int64 // из них пригодились при переходе
+	KeptOnNetChange   atomic.Int64 // соединений через сервер, переживших смену сети
+	AutoFallbackNow   atomic.Int64 // групп через сервер сейчас (показатель, обновляется при чтении)
+
 	// Сторож эпизодов: суд над каждым запросом (всплеском ≥1 КиБ вверх).
 	EpJudged          atomic.Int64 // эпизодов с вердиктом
 	EpServed          atomic.Int64 // запрос получил данные

@@ -95,7 +95,8 @@ func parseStrategies(ids []string) []desync.Strategy {
 // runBypass устанавливает соединение с обходом: первый пакет уходит по
 // стратегии, при неудаче — в новом соединении со следующей. Возвращает
 // соединение, прошедшее до ServerHello, и уже полученные байты ответа.
-// При неудаче все исходящие соединения закрыты (ok == false).
+// При неудаче все исходящие соединения закрыты (ok == false), а info — итог
+// попыток для журнала (пишет вызывающий: он знает, будет ли переход на сервер).
 func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.Key, first sniff.First,
 	label policy.Label, app string, dst netip.AddrPort, remote net.Conn, box *connBox) (conn net.Conn, pending []byte, info, winner string, ok bool) {
 
@@ -222,13 +223,13 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 	who := who(label, app)
 	if err != nil {
 		st.BypassFailed.Add(1)
-		logx.Every("bypass-fail "+key.Service+"·"+key.Group+" "+dst.Addr().String(), 30*time.Second, logx.Info,
-			"обход [%s] %s: не удался за %d мс: %s → RST приложению (режим DIRECT: на сервер не переключаемся)",
-			who, dst, took.Milliseconds(), summary)
 		if res.Conn != nil {
 			abort(res.Conn) // нетронутое соединение (все стратегии неприменимы)
 		}
-		return nil, nil, "", "", false
+		if report && tried > 0 {
+			t.fbFail(pol, key, dst, "рукопожатие") // AUTO: память неудач группы
+		}
+		return nil, nil, fmt.Sprintf("не удался за %d мс: %s", took.Milliseconds(), summary), "", false
 	}
 	st.BypassOK.Add(1)
 	plan := ""
@@ -1082,6 +1083,11 @@ func (t *Tunnel) bypassDead(w *bypassWatch, kind deathKind, detail string) {
 	}
 	logx.Every("bypass-dead "+w.key.Service+"·"+w.key.Group+" "+w.dst.Addr().String(), 10*time.Second, logx.Info,
 		"обход [%s] %s: смерть после рукопожатия — %s: %s (%s)", w.key, w.dst, kind, detail, note)
+	// AUTO: зависание — в память неудач группы (до обрыва соединения сторожем:
+	// переподключение приложения уже увидит переход на сервер).
+	if t.netKey() == w.key.Net {
+		t.fbFail(t.cfg.Policy.Load(), w.key, w.dst, fmt.Sprint("зависание ", kind))
+	}
 }
 
 // noteLaterTTFB / d2LaterFor — замеры и срок D2 поздних запросов (№≥2) сети и
@@ -1278,4 +1284,5 @@ func (t *Tunnel) nodeGoodFirst(nk string, dst netip.AddrPort, cands []desync.Str
 func (t *Tunnel) confirm(key bypass.Key, id string) {
 	t.cfg.Stats.BypassConfirmed.Add(1)
 	t.cfg.Selector.Confirm(key, id)
+	t.fbSuccess(key) // AUTO: обход работает (данными, а не одним ServerHello)
 }

@@ -181,7 +181,17 @@ func TestDecideTable(t *testing.T) {
 	insta := Input{SNI: "www.instagram.com"}
 	tg := Input{App: "org.telegram.messenger"}
 	none := Input{SNI: "example.com"}
+	// Туннель пометил: обход видео в этой сети не работает.
+	videoVia := video
+	videoVia.ViaServer = "обход не работает в этой сети"
 	rows := []row{
+		// AUTO + ViaServer: видео через сервер, QUIC тоже через сервер (не отказ).
+		{ModeAuto, videoVia, TCP, 443, OutWG, false, QUICAllow},
+		{ModeAuto, videoVia, UDP, 443, OutWG, false, QUICAllow},
+		// В DIRECT и WIREGUARD отметка не действует (ТЗ: «Обход» не переключается).
+		{ModeDirect, videoVia, TCP, 443, OutDirect, true, QUICAllow},
+		{ModeDirect, videoVia, UDP, 443, OutDirect, false, QUICReject},
+		{ModeWireGuard, videoVia, TCP, 443, OutWG, false, QUICAllow},
 		// DIRECT
 		{ModeDirect, video, TCP, 443, OutDirect, true, QUICAllow},
 		{ModeDirect, video, UDP, 443, OutDirect, false, QUICReject},

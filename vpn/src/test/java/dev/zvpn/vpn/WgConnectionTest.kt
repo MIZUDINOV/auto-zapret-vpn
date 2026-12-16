@@ -57,6 +57,13 @@ class WgConnectionTest {
     }
 
     @Test
+    fun noNetworkIsNotConnected() {
+        val c = WgConnection.of(running, VpnMode.WIREGUARD, wg(handshake = 5, up = 60), online = false)
+        assertEquals(WgConnKind.CONNECTING, c.kind)
+        assertTrue(c.text.contains("Нет сети"))
+    }
+
+    @Test
     fun errorFromCore() {
         val c = WgConnection.of(running, VpnMode.WIREGUARD, wg(error = "адрес сервера vpn.example.com не найден в DNS"))
         assertEquals(WgConnKind.ERROR, c.kind)

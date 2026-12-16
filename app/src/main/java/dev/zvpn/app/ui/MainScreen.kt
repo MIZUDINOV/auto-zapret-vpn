@@ -52,7 +52,8 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
     val loading = status is VpnStatus.Starting
     val active = status is VpnStatus.Running || loading
     val canChangeMode = status is VpnStatus.Stopped || status is VpnStatus.Error
-    val conn = WgConnection.of(status, mode, traffic?.wg)
+    val online by VpnController.online.collectAsStateWithLifecycle()
+    val conn = WgConnection.of(status, mode, traffic?.wg, online)
 
     Scaffold(topBar = { TopAppBar(title = { Text("ZVPN") }) }) { padding ->
         Column(
@@ -181,6 +182,18 @@ private fun TrafficInfo(t: Traffic) {
         },
         style = MaterialTheme.typography.bodySmall,
     )
+    // AUTO: переходы с обхода на сервер (ТЗ: «переход через сервер виден в диагностике»).
+    if (s.autoFallbackConns > 0 || s.autoFallbackOn > 0 || s.keptOnNetChange > 0) {
+        Text(
+            buildString {
+                append("Переходов на сервер ${s.autoFallbackConns}")
+                if (s.autoFallbackNow > 0) append(" · сейчас через сервер групп ${s.autoFallbackNow}")
+                if (s.autoFallbackOn > 0) append(" · уходило групп ${s.autoFallbackOn}, вернулось ${s.autoFallbackOff}")
+                if (s.keptOnNetChange > 0) append(" · без разрыва при смене сети ${s.keptOnNetChange}")
+            },
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
 }
 
 internal fun formatBytes(b: Long): String = when {

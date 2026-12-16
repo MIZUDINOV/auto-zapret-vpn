@@ -120,6 +120,7 @@ type Tunnel struct {
 
 	rejectMu sync.Mutex
 	rejected map[flowKey]flowVerdict // UDP-потоки с принятым решением (QUIC reject/drop)
+	fb       *autoFallback           // AUTO: группы, у которых обход в этой сети не работает
 	// quicRejectAt — время первого отказа QUIC по адресу (замер отката на TCP).
 	quicRejectAt map[netip.Addr]time.Time
 	hopsMu       sync.Mutex
@@ -181,7 +182,7 @@ func Start(cfg Config) (*Tunnel, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}}
+	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}, fb: newAutoFallback(nil)}
 	if cfg.Nodes != nil {
 		t.nodeBase = cfg.Nodes.Stats()
 	}
@@ -260,6 +261,29 @@ func (t *Tunnel) ResetConnections(reason string) int {
 		s.abort()
 	}
 	return len(list)
+}
+
+// ResetDirect — смена сети: обрывает только прямые соединения (их путь умер,
+// приложения переподключатся через новую сеть). Соединения через сервер идут
+// внутри туннеля WireGuard: адрес в туннеле тот же, а сам туннель переезжает
+// на новую сеть (Rebind) — они продолжаются без разрыва, приложение не замечает.
+func (t *Tunnel) ResetDirect(reason string) (reset, kept int) {
+	t.mu.Lock()
+	list := make([]*session, 0, len(t.sessions))
+	for s := range t.sessions {
+		if s.viaServer.Load() {
+			kept++
+			continue
+		}
+		list = append(list, s)
+	}
+	t.mu.Unlock()
+	for _, s := range list {
+		s.reset.Store(&reason)
+		s.abort()
+	}
+	t.cfg.Stats.KeptOnNetChange.Add(int64(kept))
+	return len(list), kept
 }
 
 // Close останавливает стек, обрывает все соединения и закрывает TUN-fd.

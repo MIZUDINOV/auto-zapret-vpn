@@ -43,6 +43,15 @@ data class CoreStats(
     val networkResets: Long = 0,
     val resetConns: Long = 0,
     val halfCloseIdles: Long = 0,
+    /** AUTO: соединений, переведённых на сервер внутри себя (незаметно для приложения). */
+    val autoFallbackConns: Long = 0,
+    /** AUTO: сколько раз группа сервиса уходила на сервер для новых соединений / возвращалась. */
+    val autoFallbackOn: Long = 0,
+    val autoFallbackOff: Long = 0,
+    /** Соединений через сервер, переживших смену сети без разрыва. */
+    val keptOnNetChange: Long = 0,
+    /** AUTO: групп сервисов через сервер сейчас. */
+    val autoFallbackNow: Long = 0,
 ) {
     val dialErrors: Long get() = dialTimeout + dialRefused + dialUnreachable + dialProtect + dialOther
 
@@ -62,6 +71,9 @@ data class CoreStats(
                 dnsQueries = l("dnsQueries"), dnsFailures = l("dnsFailures"),
                 networkResets = l("networkResets"), resetConns = l("resetConns"),
                 halfCloseIdles = l("halfCloseIdles"),
+                autoFallbackConns = l("autoFallbackConns"),
+                autoFallbackOn = l("autoFallbackOn"), autoFallbackOff = l("autoFallbackOff"),
+                keptOnNetChange = l("keptOnNetChange"), autoFallbackNow = l("autoFallbackNow"),
             )
         }
     }

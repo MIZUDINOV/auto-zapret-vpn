@@ -47,6 +47,11 @@ type Input struct {
 	// DNSPartial: список DNSNames может быть неполным (имена вытеснялись или
 	// истекли) — тогда «все имена IP относятся к сервису» утверждать нельзя.
 	DNSPartial bool
+	// ViaServer — режим AUTO: обход этой группы в текущей сети сейчас не
+	// работает (решает туннель по неудачам и зависаниям), значение — причина
+	// для журнала. Тогда группа идёт через сервер; в DIRECT и WIREGUARD не
+	// действует (ТЗ: «Обход» на сервер не переключается).
+	ViaServer string
 }
 
 // Label — метка соединения для маршрута, журнала и выбора стратегии.
@@ -401,6 +406,8 @@ func (e *Engine) Decide(in Input, l Label, proto Proto, port uint16) Decision {
 		d.Out = OutWG
 	case e.cfg.Mode == ModeAuto:
 		switch {
+		case route == RouteBypass && inGroup && in.ViaServer != "":
+			d.Out, d.Note = OutWG, in.ViaServer
 		case route == RouteBypass && inGroup:
 			d.Out, d.Bypass = OutDirect, true
 		case route == RouteDirect && known:

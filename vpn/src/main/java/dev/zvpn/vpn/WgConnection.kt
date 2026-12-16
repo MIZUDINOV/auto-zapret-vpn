@@ -33,10 +33,12 @@ data class WgConnection(val kind: WgConnKind, val text: String) {
          * Состояние активного сервера по статусу VPN, режиму и ответу ядра.
          * [wg] — последний [WgStatus] (null — устройство не поднято и ошибок нет).
          */
-        fun of(status: VpnStatus, mode: VpnMode, wg: WgStatus?): WgConnection = when {
+        fun of(status: VpnStatus, mode: VpnMode, wg: WgStatus?, online: Boolean = true): WgConnection = when {
             status is VpnStatus.Starting -> WgConnection(WgConnKind.CONNECTING, "Подключается…")
             status !is VpnStatus.Running -> WgConnection(WgConnKind.IDLE, "Ожидает: VPN выключен")
             !mode.needsServer -> WgConnection(WgConnKind.IDLE, "Ожидает: в режиме «Обход» не используется")
+            // Сети нет: соединения через сервер не рвём — продолжатся, когда она появится.
+            !online -> WgConnection(WgConnKind.CONNECTING, "Нет сети — ждём, соединения продолжатся")
             wg == null -> WgConnection(WgConnKind.CONNECTING, "Подключается…")
             wg.error.isNotEmpty() -> WgConnection(WgConnKind.ERROR, "Ошибка: ${wg.error}")
             wg.handshakeAgeSec < 0 && wg.upSec < wg.connectTimeoutSec.ifZero(CONNECT_TIMEOUT_SEC) ->

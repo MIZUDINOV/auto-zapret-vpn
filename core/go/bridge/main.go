@@ -244,12 +244,17 @@ func wgOutbound() tunnel.Outbound {
 //
 //export zvNetworkChanged
 func zvNetworkChanged(dnsCsv *C.char, reset C.int, key *C.char) {
-	setNetKey(C.GoString(key))
+	changed := setNetKey(C.GoString(key))
 	mu.Lock()
 	t, f, st := current, forwarder, counters
 	mu.Unlock()
 	if t == nil {
 		return
+	}
+	if changed {
+		// ТЗ: при смене сети способ перепроверять — группы, ушедшие на сервер
+		// в режиме AUTO, в новой (и при возврате в старую) сети снова с обхода.
+		t.ForgetFallback("смена сети")
 	}
 	ups := dns.ParseServers(C.GoString(dnsCsv))
 	f.SetUpstreams(ups)
@@ -257,10 +262,13 @@ func zvNetworkChanged(dnsCsv *C.char, reset C.int, key *C.char) {
 		logx.Infof("сеть: DNS-серверы → %v", ups)
 		return
 	}
-	n := t.ResetConnections("смена сети")
+	// Обрываются только прямые соединения: их путь умер. Соединения через
+	// сервер идут внутри туннеля WireGuard (адрес в туннеле тот же), он сам
+	// переедет на новую сеть (Rebind ниже) — для приложений без разрыва.
+	n, kept := t.ResetDirect("смена сети")
 	st.NetworkResets.Add(1)
 	st.ResetConns.Add(int64(n))
-	logx.Infof("сеть сменилась: оборвано соединений %d → приложения переподключатся через новую сеть; DNS → %v", n, ups)
+	logx.Infof("сеть сменилась: оборвано прямых соединений %d (приложения переподключатся через новую сеть), через сервер продолжаются без разрыва %d; DNS → %v", n, kept, ups)
 	if len(ups) == 0 {
 		return // сети нет: WireGuard обновим, когда она появится
 	}
@@ -271,14 +279,17 @@ func zvNetworkChanged(dnsCsv *C.char, reset C.int, key *C.char) {
 	}
 }
 
-func setNetKey(k string) {
+// setNetKey — ключ текущей сети; true — сменился.
+func setNetKey(k string) bool {
 	if k == "" {
 		k = "unknown"
 	}
 	if old := netKey.Load(); old == nil || *old != k {
 		netKey.Store(&k)
 		logx.Infof("обход: ключ сети %s — стратегии для неё: свои (подбор или запомненные)", k)
+		return true
 	}
+	return false
 }
 
 func currentNetKey() string {
@@ -296,6 +307,12 @@ func zvForgetStrategies() {
 	if selector != nil {
 		selector.Forget()
 		logx.Infof("обход: запомненные стратегии сброшены — подбор заново")
+	}
+	mu.Lock()
+	t := current
+	mu.Unlock()
+	if t != nil {
+		t.ForgetFallback("стратегии сброшены")
 	}
 	zvForgetNodes()
 }
@@ -390,6 +407,7 @@ func zvConfigure(overrides *C.char, wg C.int) *C.char {
 			all, services := policy.Changes(old.Config(), c)
 			switch {
 			case all:
+				t.ForgetFallback("смена режима или маршрутов")
 				n := t.ResetConnections("смена настроек")
 				logx.Infof("режим или маршрут по умолчанию изменились: оборвано соединений %d", n)
 			case len(services) > 0:
@@ -565,7 +583,8 @@ func zvStats() *C.char {
 	t := current
 	mu.Unlock()
 	if t != nil {
-		t.SyncNodeStats() // счётчики кэша здоровья узлов — за этот сеанс VPN
+		t.SyncNodeStats()     // счётчики кэша здоровья узлов — за этот сеанс VPN
+		t.SyncFallbackStats() // AUTO: сколько групп сейчас через сервер
 	}
 	b, _ := json.Marshal(c.Snapshot())
 	return C.CString(string(b))

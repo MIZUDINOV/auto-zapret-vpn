@@ -123,6 +123,7 @@ internal object CoreSession {
         }
         owner = service
         network = underlying
+        VpnController.updateOnline(underlying != null)
 
         monitor = UnderlyingNetworkMonitor(service, cm) { net, desc ->
             queue.launch { onNetwork(service, cm, net, desc) }
@@ -140,9 +141,10 @@ internal object CoreSession {
         service.setUnderlyingNetworks(net?.let { arrayOf(it) })
         val changed = net != network
         network = net
+        VpnController.updateOnline(net != null)
         if (net == null) {
             NativeCore.networkChanged(emptyList(), reset = true, netKey = "none")
-            Journal.i("сеть потеряна → соединения оборваны, новые не пройдут, пока сеть не появится")
+            Journal.i("сеть потеряна → прямые соединения оборваны, через сервер — ждут сеть; новые не пройдут, пока она не появится")
             return
         }
         val dns = dnsServers(cm, net)
@@ -165,6 +167,7 @@ internal object CoreSession {
             network = null
         }
         VpnController.updateTraffic(null)
+        VpnController.updateOnline(true)
     }
 
     private fun finish(service: ZVpnService, startId: Int, status: VpnStatus) {

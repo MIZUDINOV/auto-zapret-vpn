@@ -56,6 +56,11 @@ object VpnController {
     private val _mode = MutableStateFlow(VpnMode.DIRECT)
     val mode: StateFlow<VpnMode> = _mode.asStateFlow()
 
+    private val _online = MutableStateFlow(true)
+
+    /** Есть ли физическая сеть под VPN (пока VPN работает). */
+    val online: StateFlow<Boolean> = _online.asStateFlow()
+
     private val _wireGuard = MutableStateFlow(WgState())
 
     /** Серверы WireGuard и активный. */
@@ -198,6 +203,10 @@ object VpnController {
 
     internal fun update(status: VpnStatus) {
         _status.value = status
+    }
+
+    internal fun updateOnline(online: Boolean) {
+        _online.value = online
     }
 
     internal fun updateTraffic(traffic: Traffic?) {
