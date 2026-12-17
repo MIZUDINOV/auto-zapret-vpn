@@ -62,6 +62,7 @@ var (
 	pol         atomic.Pointer[policy.Engine]
 	selector    *bypass.Selector       // подбор и кэш стратегий; живёт дольше сеанса VPN
 	fallbackMem *tunnel.FallbackMemory // AUTO: память переходов на сервер (autofallback.json)
+	hopStore    *tunnel.HopStore       // замеры хопов (TTL подделки) — на весь процесс
 	nodes       *nodehealth.Store      // здоровье узлов (этап 2); живёт дольше сеанса VPN, как selector
 	netKey      atomic.Pointer[string] // ключ текущей сети для кэша стратегий
 	jrn         *journal.Journal
@@ -131,6 +132,7 @@ func zvInit(protect C.zv_protect_fn, log C.zv_log_fn, owner C.zv_owner_fn, dir *
 		selector = bypass.NewSelector(filepath.Join(files, "strategies.json"))
 		nodes = nodehealth.New(filepath.Join(files, "nodehealth.json"), nodehealth.DefaultParams(), nodehealth.SystemClock())
 		fallbackMem = tunnel.NewFallbackMemory(filepath.Join(files, "autofallback.json"))
+		hopStore = tunnel.NewHopStore()
 		nodesInfo = nodes.LoadInfo()
 	}
 	logx.SetSinks(jrn.Write, logcat)
@@ -224,6 +226,7 @@ func startTunnel(fd int, mtu uint32, dnsCsv, key string) error {
 		NetKey:   currentNetKey,
 		Nodes:    nodes,
 		Fallback: fallbackMem,
+		Hops:     hopStore,
 		WG:       wgOutbound,
 	})
 	if err != nil {

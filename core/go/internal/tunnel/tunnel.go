@@ -71,6 +71,9 @@ type Config struct {
 	// Fallback — память переходов AUTO на сервер (живёт дольше туннеля,
 	// сохраняется на диск); nil — только на время туннеля.
 	Fallback *FallbackMemory
+	// Hops — замеры числа хопов и потолки после утечек подделки (живут дольше
+	// туннеля: смена режима и перезапуск VPN их не теряют); nil — свои.
+	Hops *HopStore
 	// WG — путь «через сервер» (устройство WireGuard) на момент вызова; nil или
 	// вернул nil — сервера нет, соединения с маршрутом OutWG получают отказ.
 	// Функция, а не значение: сервер меняется на ходу без перезапуска туннеля.
@@ -132,7 +135,7 @@ type Tunnel struct {
 	// quicRejectAt — время первого отказа QUIC по адресу (замер отката на TCP).
 	quicRejectAt map[netip.Addr]time.Time
 	hopsMu       sync.Mutex
-	hopsCache    map[string]*hopEntry     // «сеть|подсеть» → число хопов (TTL подделки)
+	hs           *HopStore                // число хопов по «сеть|подсеть» (TTL подделки) и потолки
 	nodeBad      map[string]time.Time     // «сеть|подсеть|стратегия» → до какого времени не начинать с неё
 	nodeGood     map[string]nodeGoodEntry // «сеть|подсеть» → стратегия, давшая там данные
 	lastDeath    map[string]time.Time     // «сеть|подсеть» → последняя смерть соединения (диагностика)
@@ -190,7 +193,10 @@ func Start(cfg Config) (*Tunnel, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}, fb: cfg.Fallback, bh: newBypassHealth()}
+	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hs: cfg.Hops, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}, fb: cfg.Fallback, bh: newBypassHealth()}
+	if t.hs == nil {
+		t.hs = NewHopStore()
+	}
 	if t.fb == nil {
 		t.fb = newFallbackMemory(nil)
 	}

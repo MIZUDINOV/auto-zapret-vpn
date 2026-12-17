@@ -219,6 +219,7 @@ type bypassRun struct {
 	maxAttempts int
 	debugDrop   bool
 	start       time.Time
+	hopsUsed    int // число хопов, с которым считался TTL подделки (0 — не понадобилось)
 }
 
 // establish — попытки стратегиями (и общими без подделки, если свои неприменимы).
@@ -237,11 +238,14 @@ func (r *bypassRun) establish(ctx context.Context, remote net.Conn, budget time.
 		return c, err
 	}
 	res, err := bypass.Establish(ctx, bypass.Params{
-		First:       r.first.Raw,
-		Hello:       r.first.Hello,
-		Conn:        remote,
-		Redial:      redial,
-		Hops:        func(ctx context.Context) int { return t.hops(ctx, key.Net, dst) },
+		First:  r.first.Raw,
+		Hello:  r.first.Hello,
+		Conn:   remote,
+		Redial: redial,
+		Hops: func(ctx context.Context) int {
+			r.hopsUsed = t.hops(ctx, key.Net, dst)
+			return r.hopsUsed
+		},
 		Candidates:  r.cands,
 		Budget:      budget,
 		MaxAttempts: r.maxAttempts,
@@ -305,7 +309,7 @@ func (r *bypassRun) finish(res bypass.Result, err error, alive, late bool) (conn
 			st.BypassSuspectBan.Add(1)
 		}
 		if a.Outcome == bypass.FailFakeLeak {
-			t.forgetHops(key.Net, dst)
+			t.forgetHops(key.Net, dst, r.hopsUsed)
 		}
 		if a.Outcome.Failure() && a.Outcome != bypass.FailLocalWait {
 			t.markNodeBad(key.Net, dst, a.Strategy)
@@ -330,9 +334,14 @@ func (r *bypassRun) finish(res bypass.Result, err error, alive, late bool) (conn
 		// ничего не говорят: это соединение всё равно уйдёт через сервер, но
 		// узел и группа — нет.
 		if report {
-			if slices.ContainsFunc(res.Attempts, func(a bypass.Attempt) bool { return dpiFailure(a.Outcome) }) {
+			switch {
+			case slices.ContainsFunc(res.Attempts, func(a bypass.Attempt) bool { return dpiFailure(a.Outcome) }):
 				t.fbFail(pol, key, dst, "рукопожатие")
-			} else {
+			case onlyLeaks(res.Attempts):
+				// Подделка дошла до сервера — наша ошибка в числе хопов (потолок
+				// уже снижен): проба обхода не провалена, её отпустит конец
+				// соединения, и следующее соединение попробует с меньшим TTL.
+			default:
 				t.fbWeak(pol, key, "обход не дошёл до ответа: "+summary)
 			}
 		}
@@ -383,17 +392,70 @@ type hopEntry struct {
 	at   time.Time
 }
 
-// hops — число хопов до dst в текущей сети. Кэш на подсеть /24 (IPv6 — /48):
-// узлы одного сервиса рядом. Параллельные соединения ждут один замер.
-func (t *Tunnel) hops(ctx context.Context, nk string, dst netip.AddrPort) int {
+// HopStore — замеры числа хопов до подсетей и потолки после утечек подделки.
+// Ключ — «сеть|подсеть», поэтому одна память годится всем туннелям процесса:
+// мост создаёт её один раз, и перезапуск VPN или смена режима не начинают
+// замеры с нуля (иначе первая пачка соединений после старта шла на догадку).
+type HopStore struct {
+	mu    sync.Mutex
+	cache map[string]*hopEntry
+	cap   map[string]hopCap
+}
+
+// NewHopStore — пустая память хопов.
+func NewHopStore() *HopStore {
+	return &HopStore{cache: map[string]*hopEntry{}, cap: map[string]hopCap{}}
+}
+
+// hopCap — потолок числа хопов подсети после утечки подделки до сервера: TTL
+// подделки дальше не поднимается выше, чем тот, что утёк, минус один, —
+// откуда бы ни взялось число (замер, догадка по соседним подсетям /16). Без
+// потолка догадка по соседу с более длинным путём повторяла утечку на каждом
+// соединении (2026-12-17: 57.144.222.0/24 — 17 хопов, 57.144.244.0/24 — 15).
+type hopCap struct {
+	max int
+	at  time.Time
+}
+
+// hopsKey — ключ кэша хопов: сеть и подсеть /24 (IPv6 — /48).
+func hopsKey(nk string, dst netip.AddrPort) string {
 	bits := 24
 	if dst.Addr().Is6() {
 		bits = 48
 	}
 	pfx, _ := dst.Addr().Prefix(bits)
-	k := nk + "|" + pfx.String()
-	t.hopsMu.Lock()
-	e, ok := t.hopsCache[k]
+	return nk + "|" + pfx.String()
+}
+
+// capHops ограничивает h потолком подсети k (hs.mu не держим).
+func (t *Tunnel) capHops(k string, h int) int {
+	t.hs.mu.Lock()
+	defer t.hs.mu.Unlock()
+	c, ok := t.hs.cap[k]
+	if !ok {
+		return h
+	}
+	if time.Since(c.at) > hopsTTL {
+		delete(t.hs.cap, k)
+		return h
+	}
+	if h > c.max {
+		return c.max
+	}
+	return h
+}
+
+// hops — число хопов до dst в текущей сети. Кэш на подсеть /24 (IPv6 — /48):
+// узлы одного сервиса рядом. Параллельные соединения ждут один замер.
+func (t *Tunnel) hops(ctx context.Context, nk string, dst netip.AddrPort) int {
+	k := hopsKey(nk, dst)
+	return t.capHops(k, t.hopsRaw(ctx, k, nk, dst))
+}
+
+// hopsRaw — число хопов без потолка утечки.
+func (t *Tunnel) hopsRaw(ctx context.Context, k, nk string, dst netip.AddrPort) int {
+	t.hs.mu.Lock()
+	e, ok := t.hs.cache[k]
 	if ok {
 		select {
 		case <-e.done:
@@ -408,15 +470,15 @@ func (t *Tunnel) hops(ctx context.Context, nk string, dst netip.AddrPort) int {
 		}
 	}
 	if !ok {
-		if len(t.hopsCache) > 512 {
-			clear(t.hopsCache)
+		if len(t.hs.cache) > 512 {
+			clear(t.hs.cache)
 		}
 		e = &hopEntry{done: make(chan struct{})}
-		t.hopsCache[k] = e
-		t.hopsMu.Unlock()
+		t.hs.cache[k] = e
+		t.hs.mu.Unlock()
 		go t.measureHops(e, k, nk, dst)
 	} else {
-		t.hopsMu.Unlock()
+		t.hs.mu.Unlock()
 	}
 	// Попытку держим на замере не дольше hopsWaitMax: дальше — догадка по
 	// соседним подсетям этой сети (замер продолжается в фоне). Неудачный замер
@@ -428,13 +490,13 @@ func (t *Tunnel) hops(ctx context.Context, nk string, dst netip.AddrPort) int {
 		if e.hops > 0 {
 			return e.hops
 		}
-		return t.hopsFallback(nk, dst)
+		return t.hopsFallbackSafe(nk, dst)
 	case <-timer.C:
-		if g := t.hopsFallback(nk, dst); g > 0 {
+		if g := t.hopsFallbackSafe(nk, dst); g > 0 {
 			return g
 		}
 	case <-ctx.Done():
-		return t.hopsFallback(nk, dst)
+		return t.hopsFallbackSafe(nk, dst)
 	}
 	select { // в этой сети ещё ничего не замерено — ждём замер
 	case <-e.done:
@@ -452,10 +514,10 @@ func (t *Tunnel) hopsGuess(nk string, dst netip.AddrPort) int {
 		bits = 32
 	}
 	wide, _ := dst.Addr().Prefix(bits)
-	t.hopsMu.Lock()
-	defer t.hopsMu.Unlock()
+	t.hs.mu.Lock()
+	defer t.hs.mu.Unlock()
 	best, bestAt, near := 0, time.Time{}, false
-	for k, e := range t.hopsCache {
+	for k, e := range t.hs.cache {
 		select {
 		case <-e.done:
 		default:
@@ -485,10 +547,10 @@ func (t *Tunnel) hopsFallback(nk string, dst netip.AddrPort) int {
 		bits = 32
 	}
 	wide, _ := dst.Addr().Prefix(bits)
-	t.hopsMu.Lock()
-	defer t.hopsMu.Unlock()
+	t.hs.mu.Lock()
+	defer t.hs.mu.Unlock()
 	nearMin, anyMin := 0, 0
-	for k, e := range t.hopsCache {
+	for k, e := range t.hs.cache {
 		select {
 		case <-e.done:
 		default:
@@ -514,16 +576,41 @@ func (t *Tunnel) hopsFallback(nk string, dst netip.AddrPort) int {
 	return anyMin
 }
 
-// forgetHops — после утечки подделки до сервера: число хопов, видимо, завышено.
-func (t *Tunnel) forgetHops(nk string, dst netip.AddrPort) {
-	bits := 24
-	if dst.Addr().Is6() {
-		bits = 48
+// hopsGuessMargin — запас догадки по соседним подсетям: заниженный TTL
+// безопасен (подделке достаточно пройти DPI провайдера в первых хопах),
+// завышенный доводит подделку до сервера и ломает соединение. Соседняя
+// подсеть того же /16 бывает дальше на 2 хопа (Wi‑Fi: 57.144.222.0/24 — 17,
+// 57.144.244.0/24 — 15; LTE: догадка 15 при замере 13, 2026-12-17).
+const hopsGuessMargin = 2
+
+// hopsFallbackSafe — догадка по соседям с запасом (не меньше 2: TTL подделки ≥ 1).
+func (t *Tunnel) hopsFallbackSafe(nk string, dst netip.AddrPort) int {
+	g := t.hopsFallback(nk, dst)
+	if g == 0 {
+		return 0
 	}
-	pfx, _ := dst.Addr().Prefix(bits)
-	t.hopsMu.Lock()
-	delete(t.hopsCache, nk+"|"+pfx.String())
-	t.hopsMu.Unlock()
+	return max(g-hopsGuessMargin, 2)
+}
+
+// forgetHops — после утечки подделки до сервера: число хопов, видимо, завышено.
+// Замер подсети — заново, а used (хопы, с которыми подделка утекла) задаёт
+// потолок: следующие подделки не выше прежнего TTL минус один.
+func (t *Tunnel) forgetHops(nk string, dst netip.AddrPort, used int) {
+	k := hopsKey(nk, dst)
+	t.hs.mu.Lock()
+	delete(t.hs.cache, k)
+	capped := false
+	if used > 1 {
+		if c, ok := t.hs.cap[k]; !ok || used-1 < c.max || time.Since(c.at) > hopsTTL {
+			t.hs.cap[k] = hopCap{max: used - 1, at: time.Now()}
+			capped = true
+		}
+	}
+	t.hs.mu.Unlock()
+	if capped {
+		logx.Infof("обход: до %s подделка дошла до сервера с хопами %d → потолок %d (TTL подделки не выше %d), замер заново",
+			k[strings.IndexByte(k, '|')+1:], used, used-1, used-2)
+	}
 }
 
 // measureHops — отдельно от соединения: его отмена не должна портить кэш.
@@ -557,6 +644,15 @@ func (t *Tunnel) measureHops(e *hopEntry, k, nk string, dst netip.AddrPort) {
 	hops := bypass.FindHopsGuess(ctx, probe, t.hopsGuess(nk, dst))
 	if t.netKey() != nk {
 		hops = 0 // сеть сменилась во время замера — результат не про эту сеть
+	}
+	if hops == 0 && t.ctx.Err() != nil {
+		// Туннель остановлен посреди замера: память общая для туннелей, «не
+		// удалось» в ней остаться не должно — следующий туннель замерит заново.
+		t.hs.mu.Lock()
+		if t.hs.cache[k] == e {
+			delete(t.hs.cache, k)
+		}
+		t.hs.mu.Unlock()
 	}
 	e.hops, e.at = hops, time.Now()
 	close(e.done)
@@ -1185,6 +1281,21 @@ func (t *Tunnel) afterBypass(w *bypassWatch, res relay.Result, sess *session, to
 // попытками). D3 (встал посреди записи) может зависеть от стратегии: она
 // откладывается на узле и идёт в подбор группы (с весом, см. Selector).
 // dpiFailure — исход попытки, говорящий о блокировке (для памяти AUTO).
+// onlyLeaks: все применённые попытки кончились утечкой подделки до сервера.
+func onlyLeaks(as []bypass.Attempt) bool {
+	n := 0
+	for _, a := range as {
+		switch a.Outcome {
+		case bypass.NotApplicable, bypass.Aborted:
+		case bypass.FailFakeLeak:
+			n++
+		default:
+			return false
+		}
+	}
+	return n > 0
+}
+
 func dpiFailure(o bypass.Outcome) bool {
 	switch o {
 	case bypass.FailUnacked, bypass.FailTimeout, bypass.FailRST, bypass.FailAlert, bypass.FailBadHello, bypass.SuspectBan:
