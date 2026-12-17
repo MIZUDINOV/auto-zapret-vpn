@@ -17,6 +17,8 @@ type Overrides struct {
 	Services        map[string]ServiceOverride `json:"services,omitempty"`
 	Custom          []Service                  `json:"custom,omitempty"` // сервисы, добавленные пользователем
 	Bypass          *BypassOverride            `json:"bypass,omitempty"`
+	// LearnAuto — Config.LearnAuto (экран «Сервисы»).
+	LearnAuto *bool `json:"learnAuto,omitempty"`
 	// Debug — отладка и замеры (только в памяти, через отладочный приёмник).
 	Debug *DebugOverride `json:"debug,omitempty"`
 }
@@ -127,6 +129,9 @@ func Merge(def Config, o Overrides) (Config, []string) {
 	var warn []string
 	if o.Mode != nil {
 		c.Mode = *o.Mode
+	}
+	if o.LearnAuto != nil {
+		c.LearnAuto = *o.LearnAuto
 	}
 	if o.DefaultRoute != nil {
 		c.DefaultRoute = *o.DefaultRoute
@@ -279,6 +284,8 @@ func Load(overridesJSON []byte, wgAvailable, strict bool) (Config, []string, err
 // (сбросить только их соединения). Параметры обхода (Bypass, в том числе
 // режимы сторожа Watch) не сравниваются: новые соединения берут их из снимка.
 func Changes(a, b Config) (all bool, services []string) {
+	// LearnAuto не рвёт соединения и не стирает память: он меняет путь только
+	// новых соединений прочих сайтов (профили сервисов не трогает).
 	if a.Mode != b.Mode || a.DefaultRoute != b.DefaultRoute || len(a.Services) != len(b.Services) {
 		return true, nil
 	}

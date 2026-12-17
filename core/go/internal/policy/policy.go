@@ -3,8 +3,11 @@ package policy
 import (
 	"fmt"
 	"net/netip"
+	"path"
 	"slices"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // OtherGroup — группа соединения приложения сервиса к сайту, которого нет
@@ -62,11 +65,63 @@ type Label struct {
 	Host       string // имя сайта, по которому определена группа ("" если нет)
 	Source     Source // откуда известен сервис
 	HostSource Source // откуда известно имя Host (SNI или DNS)
-	svc        int    // индекс сервиса в конфиге
-	group      int    // индекс группы; -1 для OtherGroup
+	// Site — регистрируемый домен (eTLD+1) для соединений вне групп сервисов
+	// (браузер, прочие приложения, сайты вне групп приложения сервиса): ключ
+	// самообучения обхода. "" — имени нет (IP, ECH без DNS-имени).
+	Site  string
+	svc   int // индекс сервиса в конфиге
+	group int // индекс группы; -1 для OtherGroup
 }
 
 func (l Label) Known() bool { return l.Service != "" }
+
+// LearnService — сервис ключей памяти обхода для сайтов без профиля:
+// {Net, "*", Site} в Selector и памяти переходов AUTO.
+const LearnService = "*"
+
+// BypassKey — сервис и группа для памяти обхода: группа сервиса или
+// «*»+сайт для самообучения; ("", "") — памяти нет.
+func (l Label) BypassKey() (service, group string) {
+	switch {
+	case l.Known() && l.group >= 0:
+		return l.Service, l.Group
+	case l.Site != "":
+		return LearnService, l.Site
+	}
+	return "", ""
+}
+
+// echPublic — внешние имена настоящего ECH (общие для многих сайтов).
+var echPublic = map[string]bool{"cloudflare-ech.com": true}
+
+func h0(in Input) string { return strings.TrimSuffix(strings.ToLower(in.SNI), ".") }
+
+// siteOf — регистрируемый домен соединения: из SNI, при ECH (внешнее имя
+// общее для многих сайтов) — из имени DNS; IP и ошибки — "".
+func siteOf(in Input) string {
+	h := in.SNI
+	// ECH (у Chrome почти всегда — GREASE): внешнее имя может быть общим
+	// (cloudflare-ech.com); как в matchByName — DNS, только если SNI нет среди
+	// имён этого IP.
+	if h == "" || (in.ECH && len(in.DNSNames) > 0 && !slices.Contains(in.DNSNames, h)) {
+		h = ""
+		if len(in.DNSNames) > 0 {
+			h = in.DNSNames[0]
+		}
+	}
+	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if h == "" || (in.ECH && h == h0(in)) && echPublic[h] {
+		return "" // внешнее имя настоящего ECH — общее для многих сайтов
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return ""
+	}
+	s, err := publicsuffix.EffectiveTLDPlusOne(h)
+	if err != nil {
+		return ""
+	}
+	return s
+}
 
 // String — «YouTube·video www.youtube.com (SNI)» для журнала.
 func (l Label) String() string {
@@ -112,6 +167,7 @@ type Engine struct {
 	apps    map[string]int
 	cidrs   []cidrRef
 	sniff   map[uint16]bool
+	groups  map[string]*Group // «сервис|группа» → группа (свойства узлов, порог подтверждения)
 }
 
 // New готовит снимок; конфиг должен пройти Validate.
@@ -123,6 +179,7 @@ func New(cfg Config) (*Engine, error) {
 		exclude: map[string]int{},
 		apps:    map[string]int{},
 		sniff:   map[uint16]bool{},
+		groups:  map[string]*Group{},
 	}
 	for si, s := range cfg.Services {
 		if !s.Enabled {
@@ -134,6 +191,7 @@ func New(cfg Config) (*Engine, error) {
 			}
 		}
 		for gi, g := range s.Groups {
+			e.groups[s.ID+"|"+g.ID] = &e.cfg.Services[si].Groups[gi]
 			for _, rule := range g.Domains {
 				d, kind, err := parseRule(rule)
 				if err != nil {
@@ -171,6 +229,45 @@ func New(cfg Config) (*Engine, error) {
 }
 
 func (e *Engine) Config() Config { return e.cfg }
+
+// Group — свойства группы сервиса по id (nil — нет такой включённой группы,
+// например OtherGroup). Не менять: общий снимок.
+func (e *Engine) Group(service, group string) *Group {
+	if service == "" {
+		return nil
+	}
+	return e.groups[service+"|"+group]
+}
+
+// IsNode: host — узел раздачи группы (по шаблонам NodeHost).
+func (g *Group) IsNode(host string) bool {
+	if g == nil {
+		return false
+	}
+	for _, p := range g.NodeHost {
+		if ok, _ := path.Match(p, host); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// ManyNodes: у группы много взаимозаменяемых узлов раздачи.
+func (g *Group) ManyNodes() bool { return g != nil && len(g.NodeHost) > 0 }
+
+// Quarantine: отказавший узел — отказ на SYN, а не путь через сервер.
+func (g *Group) Quarantine() bool { return g.ManyNodes() && g.NodeFail == NodeFailQuarantine }
+
+// IsMedia: строгий сторож узлов видео (см. Group.Media).
+func (g *Group) IsMedia() bool { return g.ManyNodes() && g.Media }
+
+// ConfirmBytes — порог подтверждения стратегии данными (0 — по умолчанию).
+func (g *Group) ConfirmBytes() int {
+	if g == nil || g.ConfirmKB == 0 {
+		return 0
+	}
+	return g.ConfirmKB << 10
+}
 
 // HasBlock: есть ли включённый сервис с маршрутом block (тогда туннель ждёт
 // ответа о приложении-владельце до подключения, чтобы блокировать сразу).
@@ -284,8 +381,36 @@ func firstHost(in Input) (string, Source) {
 //     → сервис сайта: ему нужен свой обход и своё правило QUIC.
 //   - Приложение к сайту вне сервисов → сервис приложения, группа OtherGroup.
 func (e *Engine) Classify(in Input) Label {
+	l := e.classify(in)
+	if l.group < 0 {
+		l.Site = siteOf(in)
+	}
+	return l
+}
+
+// appIndex — сервис приложения; app — имя пакета или несколько через запятую
+// (общий UID): подходит любое из них.
+func (e *Engine) appIndex(app string) (int, bool) {
+	if app == "" {
+		return 0, false
+	}
+	if si, ok := e.apps[app]; ok {
+		return si, true
+	}
+	if !strings.Contains(app, ",") {
+		return 0, false
+	}
+	for _, a := range strings.Split(app, ",") {
+		if si, ok := e.apps[a]; ok {
+			return si, true
+		}
+	}
+	return 0, false
+}
+
+func (e *Engine) classify(in Input) Label {
 	r, host, hsrc, named := e.matchByName(in)
-	if si, ok := e.apps[in.App]; ok && in.App != "" {
+	if si, ok := e.appIndex(in.App); ok {
 		if named && r.svc == si {
 			return e.label(si, r.group, host, SourceApp, hsrc)
 		}
@@ -368,9 +493,11 @@ const (
 // Decision — решение по соединению.
 type Decision struct {
 	Out    Outbound
-	Bypass bool // применять обход DPI (только TCP, только известные группы сервиса с обходом)
-	QUIC   QUIC // для UDP/443: allow, reject или drop
-	Label  Label
+	Bypass bool // применять обход DPI (только TCP: группы сервиса с обходом и самообучение)
+	// Learn — самообучение сайта без профиля (Label.Site): первая ступень «none».
+	Learn bool
+	QUIC  QUIC // для UDP/443: allow, reject или drop
+	Label Label
 	// Note — пояснение для журнала, если решение не очевидно из маршрута
 	// (например, «маршрут wg, режим DIRECT → напрямую»).
 	Note string
@@ -398,6 +525,9 @@ func (e *Engine) Decide(in Input, l Label, proto Proto, port uint16) Decision {
 		route = e.cfg.Services[l.svc].Route
 	}
 	inGroup := known && l.group >= 0
+	// Самообучение: сайт без группы сервиса (браузер, прочие приложения, сайт
+	// вне групп приложения сервиса) с именем; маршрут не «сервер» и не «блок».
+	learn := !inGroup && l.Site != "" && (route == RouteDirect || route == RouteBypass)
 
 	switch {
 	case route == RouteBlock:
@@ -410,6 +540,10 @@ func (e *Engine) Decide(in Input, l Label, proto Proto, port uint16) Decision {
 			d.Out, d.Note = OutWG, in.ViaServer
 		case route == RouteBypass && inGroup:
 			d.Out, d.Bypass = OutDirect, true
+		case learn && e.cfg.LearnAuto && in.ViaServer != "":
+			d.Out, d.Note = OutWG, in.ViaServer
+		case learn && e.cfg.LearnAuto:
+			d.Out, d.Bypass, d.Learn = OutDirect, true, true
 		case route == RouteDirect && known:
 			d.Out = OutDirect
 		default:
@@ -420,12 +554,14 @@ func (e *Engine) Decide(in Input, l Label, proto Proto, port uint16) Decision {
 		switch {
 		case route == RouteBypass && inGroup:
 			d.Bypass = true
+		case learn:
+			d.Bypass, d.Learn = true, true
 		case route == RouteWG:
 			d.Note = "маршрут wg, режим DIRECT → напрямую"
 		}
 	}
 	if proto != TCP {
-		d.Bypass = false
+		d.Bypass, d.Learn = false, false
 	}
 	if proto == UDP && port == 443 {
 		d.QUIC = e.quicRule(in, l, route, d.Out)
@@ -483,6 +619,9 @@ func strictest(groups []Group) QUIC {
 
 // OwnStrategies: у группы метки свой список стратегий (не общий).
 func (e *Engine) OwnStrategies(l Label) bool {
+	if svc, _ := l.BypassKey(); svc == LearnService {
+		return len(e.cfg.Bypass.LearnStrategies) > 0
+	}
 	return l.Known() && l.group >= 0 && len(e.cfg.Services[l.svc].Groups[l.group].Strategies) > 0
 }
 
@@ -492,6 +631,8 @@ func (e *Engine) Strategies(l Label) []string {
 		if g := e.cfg.Services[l.svc].Groups[l.group]; len(g.Strategies) > 0 {
 			return g.Strategies
 		}
+	} else if l.Site != "" && len(e.cfg.Bypass.LearnStrategies) > 0 {
+		return e.cfg.Bypass.LearnStrategies
 	}
 	return e.cfg.Bypass.Strategies
 }

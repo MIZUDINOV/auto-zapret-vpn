@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,18 +74,14 @@ func (t *Tunnel) autoFB(pol *policy.Engine) bool {
 	return !ok || h.Healthy()
 }
 
-// multiNodeGroup — группа с множеством взаимозаменяемых узлов (видео
-// YouTube: googlevideo, кэш-узлы провайдера), где у плеера есть запасные.
-func multiNodeGroup(group string) bool { return group == "video" }
-
 // probeHost — годится ли соединение в пробу обхода группы после срока. Для
 // видео — только узел раздачи (rr…---sn-…): он доберёт порог подтверждения
 // (confirmVideo). Redirector и прочие *.googlevideo.com — нет: их ответ мал (≈9 КБ,
 // замер 2026-12-17) — проба висела бы без итога, а напрямую redirector отдаёт
 // плееру кэш-узлы провайдера, которые через сервер (пока проба идёт) не
 // отдают ничего.
-func probeHost(group, host string) bool {
-	return !multiNodeGroup(group) || isVideoNode(host)
+func probeHost(g *policy.Group, host string) bool {
+	return !g.ManyNodes() || g.IsNode(host)
 }
 
 // placeOf — «место» узла для памяти неудач: подсеть /24 (IPv6 — /48).
@@ -97,8 +94,24 @@ func placeOf(dst netip.AddrPort) string {
 	return p.String()
 }
 
+// fbKeyOf — ключ памяти переходов: группа сервиса или «*»+сайт (самообучение).
 func fbKeyOf(net string, l policy.Label) fbKey {
-	return fbKey{Net: net, Service: l.Service, Group: l.Group}
+	svc, grp := l.BypassKey()
+	return fbKey{Net: net, Service: svc, Group: grp}
+}
+
+// hasBypassKey: у соединения есть ключ памяти обхода (группа или сайт).
+func hasBypassKey(l policy.Label) bool {
+	svc, _ := l.BypassKey()
+	return svc != ""
+}
+
+// fbActive: память переходов AUTO действует для метки — группа сервиса или
+// сайт самообучения при включённом LearnAuto (иначе прочие сайты в AUTO
+// просто идут через сервер, как раньше).
+func fbActive(pol *policy.Engine, l policy.Label) bool {
+	svc, _ := l.BypassKey()
+	return svc != "" && (svc != policy.LearnService || pol.Config().LearnAuto)
 }
 
 func nodeKeyOf(net string, dst netip.AddrPort) fbNodeKey {
@@ -125,7 +138,7 @@ type fbConn struct {
 func (t *Tunnel) markViaServer(pol *policy.Engine, in *policy.Input, label policy.Label, fc *fbConn, sni bool, dst netip.AddrPort) {
 	in.ViaServer = ""
 	fc.via = ""
-	if !t.autoFB(pol) || label.Service == "" {
+	if !t.autoFB(pol) || !fbActive(pol, label) {
 		return
 	}
 	nk := t.netKey()
@@ -142,7 +155,7 @@ func (t *Tunnel) markViaServer(pol *policy.Engine, in *policy.Input, label polic
 	if fc.probe && fc.probeKey == k {
 		return // проба — обходом
 	}
-	via, at := t.fb.RouteFor(k, probeHost(label.Group, in.SNI))
+	via, at := t.fb.RouteFor(k, probeHost(pol.Group(label.Service, label.Group), in.SNI))
 	in.ViaServer, fc.via = via, via
 	if via != "" {
 		// Группа идёт через сервер — и связанные с ней (Together); связь,
@@ -158,7 +171,7 @@ func (t *Tunnel) markViaServer(pol *policy.Engine, in *policy.Input, label polic
 // markViaServerUDP — то же для QUIC, без пробы: проба — только по TCP.
 func (t *Tunnel) markViaServerUDP(pol *policy.Engine, in *policy.Input, label policy.Label, dst netip.AddrPort) {
 	in.ViaServer = ""
-	if !t.autoFB(pol) || label.Service == "" {
+	if !t.autoFB(pol) || !fbActive(pol, label) {
 		return
 	}
 	nk := t.netKey()
@@ -185,11 +198,20 @@ func (t *Tunnel) fbFail(pol *policy.Engine, key bypass.Key, dst netip.AddrPort, 
 	// провайдера через зарубежный сервер не отдают ничего (замер 2026-12-16).
 	// Узел — через сервер с первой неудачи — для групп с немногими узлами
 	// (API, картинки), где уйти больше некуда.
-	multi := multiNodeGroup(key.Group)
-	if !multi {
+	// Узлы CDN Instagram (policy.Group.NodeFail=server) — тоже много, но через
+	// сервер отдают: отказавший узел — через сервер, группа остаётся на обходе.
+	g := pol.Group(key.Service, key.Group)
+	multi := g.Quarantine()
+	// Сайт без профиля: адрес часто общий (CDN, Cloudflare) — узел через
+	// сервер только по признакам уровня адреса (подключение), не по SNI.
+	learnSNI := key.Service == policy.LearnService && !strings.HasPrefix(kind, "подключение")
+	if !multi && !learnSNI {
 		if ev := t.fb.FailNode(nodeKeyOf(key.Net, dst), kind); ev.Activated {
 			t.cfg.Stats.AutoNodeOn.Add(1)
 			logx.Infof("%s узел %s [%s]: %s → соединения к узлу через сервер на %s", fbTag, dst.Addr(), k, kind, ev.TTL)
+		}
+		if g.ManyNodes() {
+			return // неудача узла — не неудача группы
 		}
 	}
 	ev := t.fb.Fail(k, placeOf(dst), kind, multi)
@@ -417,7 +439,7 @@ func (t *Tunnel) dialMemoryServer(label policy.Label, app string, dst netip.Addr
 	c, err := wg.DialTCP(ctx, dst)
 	cancel()
 	if err == nil {
-		if !multiNodeGroup(label.Group) { // у видео неудачу видит сторож данных, не подключение
+		if !t.groupOf(label.Service, label.Group).IsMedia() { // у видео неудачу видит сторож данных, не подключение
 			t.fb.ServerReached(fbNodeKey{Net: nk, IP: placeOf(dst)})
 		}
 		return c, nil
@@ -433,7 +455,8 @@ func (t *Tunnel) dialMemoryServer(label policy.Label, app string, dst netip.Addr
 // serverDeadFor — соединение пошло бы через сервер к месту, которое через
 // сервер не отдаёт данные (группа видео в AUTO).
 func (t *Tunnel) serverDeadFor(dec policy.Decision, label policy.Label, dst netip.AddrPort) bool {
-	return dec.Out == policy.OutWG && label.Service != "" && t.autoFB(t.cfg.Policy.Load()) &&
+	pol := t.cfg.Policy.Load()
+	return dec.Out == policy.OutWG && fbActive(pol, label) && t.autoFB(pol) &&
 		t.fb.IsServerDead(fbNodeKey{Net: t.netKey(), IP: placeOf(dst)})
 }
 
@@ -476,7 +499,7 @@ func (t *Tunnel) ServerRoutedName(name string) bool {
 	}
 	in := policy.Input{SNI: name}
 	label := pol.Classify(in)
-	if label.Service != "" {
+	if fbActive(pol, label) {
 		in.ViaServer = t.fb.Peek(fbKeyOf(t.netKey(), label))
 	}
 	return pol.Decide(in, label, policy.TCP, 443).Out == policy.OutWG
@@ -498,6 +521,15 @@ func (t *Tunnel) RecheckFallback(net string) {
 }
 
 // ForgetFallback — смена режима, маршрутов, сброс стратегий: всё с обхода.
+// ForgetServices — память переходов только этих сервисов (включатель на экране
+// «Сервисы»): память других сервисов, узлов и пути через сервер не трогаем.
+func (t *Tunnel) ForgetServices(ids []string, why string) {
+	if n := t.fb.ForgetServices(ids); n > 0 {
+		logx.Infof("%s: %s %v → шедших через сервер групп %d — снова пробуем обход", fbBackTag, why, ids, n)
+		t.ClearUDPVerdicts()
+	}
+}
+
 func (t *Tunnel) ForgetFallback(why string) {
 	if g, n := t.fb.Forget(); g+n > 0 {
 		logx.Infof("%s: %s → шедших через сервер групп %d, узлов %d — снова пробуем обход", fbBackTag, why, g, n)
@@ -567,7 +599,7 @@ func (t *Tunnel) raceConnect(pol *policy.Engine, dst netip.AddrPort, label polic
 		return wg.DialTCP(ctx, dst)
 	}
 	res, err := raceDial(t.ctx, hedge, fbConnectTimeout, direct, server, isBlock)
-	key := bypass.Key{Net: nk, Service: label.Service, Group: label.Group}
+	key := bypassKeyOf(nk, label)
 	if err != nil {
 		// Оба пути не подключились. Прямой заблокирован — это неудача обхода
 		// независимо от сервера: группа уйдёт на сервер, и её имена начнут
@@ -590,7 +622,7 @@ func (t *Tunnel) raceConnect(pol *policy.Engine, dst netip.AddrPort, label polic
 		}
 		return res.Conn, false, nil
 	}
-	if !multiNodeGroup(label.Group) { // у видео неудачу видит сторож данных, не подключение
+	if !pol.Group(label.Service, label.Group).IsMedia() { // у видео неудачу видит сторож данных, не подключение
 		t.fb.ServerReached(fbNodeKey{Net: nk, IP: placeOf(dst)})
 	}
 	st := t.cfg.Stats
@@ -707,7 +739,7 @@ func (t *Tunnel) rerouteToBypass(pol *policy.Engine, dec policy.Decision, out, w
 		}
 		t.cfg.Stats.DialError(o.err)
 		if t.netKey() == nk {
-			t.fbFail(pol, bypass.Key{Net: nk, Service: label.Service, Group: label.Group}, dst, "подключение: "+stats.Classify(o.err))
+			t.fbFail(pol, bypassKeyOf(nk, label), dst, "подключение: "+stats.Classify(o.err))
 		}
 		fc.reason = fmt.Sprintf("по SNI — обход, но напрямую %s за %d мс", stats.Classify(o.err), o.at.Milliseconds())
 	case <-timer.C:
@@ -725,7 +757,7 @@ func (t *Tunnel) rerouteToBypass(pol *policy.Engine, dec policy.Decision, out, w
 			}
 			if isBlock(o.err) && t.netKey() == nk {
 				t.cfg.Stats.DialError(o.err)
-				t.fbFail(pol, bypass.Key{Net: nk, Service: label.Service, Group: label.Group}, dst, "подключение: "+stats.Classify(o.err))
+				t.fbFail(pol, bypassKeyOf(nk, label), dst, "подключение: "+stats.Classify(o.err))
 			}
 		}()
 	}
@@ -888,5 +920,6 @@ func (t *Tunnel) dialServerFallback(dst netip.AddrPort, spare *wgSpare) (c net.C
 }
 
 func bypassKeyOf(net string, l policy.Label) bypass.Key {
-	return bypass.Key{Net: net, Service: l.Service, Group: l.Group}
+	svc, grp := l.BypassKey()
+	return bypass.Key{Net: net, Service: svc, Group: grp}
 }

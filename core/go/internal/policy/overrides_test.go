@@ -24,7 +24,7 @@ func TestMergeApplies(t *testing.T) {
 			Groups: []Group{{ID: "main", QUIC: QUICReject, Domains: []string{"discord.com"}}}}},
 		Bypass: &BypassOverride{BudgetMs: ptr(3000), Strategies: []string{"tlsrec(s+1)"}},
 	}
-	c, warn := Merge(Default(), o)
+	c, warn := Merge(testDefault(), o)
 	if len(warn) != 0 {
 		t.Fatalf("warnings: %v", warn)
 	}
@@ -51,14 +51,14 @@ func TestMergeApplies(t *testing.T) {
 		t.Fatalf("bypass: %+v", c.Bypass)
 	}
 	// Умолчания не испорчены правками.
-	if d := Default(); slices.Contains(d.Services[0].Groups[1].Domains, "youtube.example") || !d.Services[1].Enabled {
+	if d := testDefault(); slices.Contains(d.Services[0].Groups[1].Domains, "youtube.example") || !d.Services[1].Enabled {
 		t.Fatal("defaults mutated")
 	}
 }
 
 // Новые умолчания (новый домен в группе) доходят до пользователя с правками.
 func TestMergeKeepsNewDefaults(t *testing.T) {
-	newDef := Default()
+	newDef := testDefault()
 	newDef.DefaultsVersion++
 	newDef.Services[0].Groups[0].Domains = append(newDef.Services[0].Groups[0].Domains, "video.new-cdn.example")
 	o := Overrides{DefaultsVersion: DefaultsVersion, Services: map[string]ServiceOverride{
@@ -82,7 +82,7 @@ func TestMergeWarnings(t *testing.T) {
 		},
 		Custom: []Service{{ID: "youtube"}},
 	}
-	_, warn := Merge(Default(), o)
+	_, warn := Merge(testDefault(), o)
 	if len(warn) != 4 {
 		t.Fatalf("warnings: %v", warn)
 	}
@@ -105,26 +105,26 @@ func TestLoad(t *testing.T) {
 		}
 	}
 	// ForceStrategy не попадает в JSON.
-	d := Default()
+	d := testDefault()
 	d.ForceStrategy = "tlsrec(s+1)"
 	if strings.Contains(string(d.JSON()), "tlsrec(s+1)\"") && strings.Contains(string(d.JSON()), "ForceStrategy") {
 		t.Fatal("force strategy serialized")
 	}
-	if p, err := Parse(Default().JSON(), false); err != nil || p.Bypass.BudgetMs != Default().Bypass.BudgetMs {
+	if p, err := Parse(testDefault().JSON(), false); err != nil || p.Bypass.BudgetMs != testDefault().Bypass.BudgetMs {
 		t.Fatalf("roundtrip: %v", err)
 	}
 }
 
 // Режим AUTO сохранён, а WireGuard нет: режим DIRECT, остальные правки на месте.
 func TestLoadKeepsOverridesWhenWGMissing(t *testing.T) {
-	c, warn, err := Load([]byte(`{"mode":"auto","services":{"telegram":{"route":"block"}}}`), false, false)
-	if err != nil || c.Mode != ModeDirect || c.Services[2].Route != RouteBlock || len(warn) != 1 {
-		t.Fatalf("mode=%s route=%s warn=%v err=%v", c.Mode, c.Services[2].Route, warn, err)
+	c, warn, err := Load([]byte(`{"mode":"auto","services":{"instagram":{"route":"block"}}}`), false, false)
+	if err != nil || c.Mode != ModeDirect || c.Services[1].Route != RouteBlock || len(warn) != 1 {
+		t.Fatalf("mode=%s route=%s warn=%v err=%v", c.Mode, c.Services[1].Route, warn, err)
 	}
 }
 
 func TestDisabledCustomServiceWarns(t *testing.T) {
-	_, warn := Merge(Default(), Overrides{Custom: []Service{{ID: "z", Name: "Z", Route: RouteDirect,
+	_, warn := Merge(testDefault(), Overrides{Custom: []Service{{ID: "z", Name: "Z", Route: RouteDirect,
 		Groups: []Group{{ID: "g", QUIC: QUICAllow, Domains: []string{"z.com"}}}}}})
 	if len(warn) != 1 || !strings.Contains(warn[0], "выключен") {
 		t.Fatalf("warn %v", warn)
@@ -138,20 +138,20 @@ func TestLoadStrictRejectsWGModes(t *testing.T) {
 }
 
 func TestChanges(t *testing.T) {
-	a := Default()
-	if all, s := Changes(a, Default()); all || len(s) != 0 {
+	a := testDefault()
+	if all, s := Changes(a, testDefault()); all || len(s) != 0 {
 		t.Fatal("no changes expected")
 	}
-	b, _ := Merge(Default(), Overrides{Services: map[string]ServiceOverride{"youtube": {QUIC: map[string]QUIC{"video": QUICAllow}}}})
+	b, _ := Merge(testDefault(), Overrides{Services: map[string]ServiceOverride{"youtube": {QUIC: map[string]QUIC{"video": QUICAllow}}}})
 	if all, s := Changes(a, b); all || len(s) != 1 || s[0] != "youtube" {
 		t.Fatalf("quic change: all=%v %v", all, s)
 	}
-	b, _ = Merge(Default(), Overrides{Services: map[string]ServiceOverride{"telegram": {AddApps: []string{"x.y.z"}}}})
+	b, _ = Merge(testDefault(), Overrides{Services: map[string]ServiceOverride{"telegram": {AddApps: []string{"x.y.z"}}}})
 	if _, s := Changes(a, b); len(s) != 1 || s[0] != "telegram" {
 		t.Fatalf("apps change: %v", s)
 	}
 	m := ModeDirect
-	b, _ = Merge(Default(), Overrides{Mode: &m, DefaultRoute: ptr(RouteBlock)})
+	b, _ = Merge(testDefault(), Overrides{Mode: &m, DefaultRoute: ptr(RouteBlock)})
 	if all, _ := Changes(a, b); !all {
 		t.Fatal("default route change must reset all")
 	}

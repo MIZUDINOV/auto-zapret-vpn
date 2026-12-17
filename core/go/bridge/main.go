@@ -173,12 +173,19 @@ func owner(proto policy.Proto, src, dst netip.AddrPort) string {
 	cs, cd := C.CString(src.Addr().String()), C.CString(dst.Addr().String())
 	defer C.free(unsafe.Pointer(cs))
 	defer C.free(unsafe.Pointer(cd))
-	var buf [256]C.char
+	var buf [1024]C.char // общий UID — несколько пакетов через запятую
 	n := C.zv_call_owner(f, C.int(p), cs, C.int(src.Port()), cd, C.int(dst.Port()), &buf[0], C.int(len(buf)))
 	if n <= 0 || int(n) >= len(buf) {
 		return ""
 	}
-	return C.GoStringN(&buf[0], n)
+	s := C.GoStringN(&buf[0], n)
+	if int(n) >= len(buf)-1 { // обрезано: последнее имя пакета неполное
+		if i := strings.LastIndexByte(s, ','); i > 0 {
+			return s[:i]
+		}
+		return ""
+	}
+	return s
 }
 
 // zvStart запускает туннель на TUN-fd; dnsCsv — DNS-серверы текущей сети.
@@ -423,7 +430,7 @@ func zvConfigure(overrides *C.char, wg C.int) *C.char {
 				n := t.ResetConnections("смена настроек")
 				logx.Infof("режим или маршрут по умолчанию изменились: оборвано соединений %d", n)
 			case len(services) > 0:
-				t.ForgetFallback("смена настроек сервисов")
+				t.ForgetServices(services, "смена настроек сервисов")
 				n := t.ResetServices(services, "смена настроек сервиса")
 				logx.Infof("изменились сервисы %v: оборвано их соединений %d", services, n)
 			case !maps.Equal(old.Config().DebugFailBypass, c.DebugFailBypass):

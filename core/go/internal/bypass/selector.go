@@ -23,6 +23,9 @@ type Key struct {
 
 func (k Key) String() string { return k.Service + "·" + k.Group + " @ " + k.Net }
 
+// LearnService — сервис ключей сайтов самообучения (policy.LearnService).
+const LearnService = "*"
+
 // Паузы понижения стратегии после неудачи (план, §3.5).
 const (
 	demoteFail  = 2 * time.Minute
@@ -107,6 +110,29 @@ type entry struct {
 	rr        int                   // сдвиг перебора: параллельные соединения пробуют разное
 }
 
+// maxEntries — предел записей в памяти: сайтов самообучения может быть много.
+const maxEntries = 2048
+
+// evictLearn — вытесняет сайты самообучения: сначала неподтверждённые, при
+// нехватке — подтверждённые старше суток. Группы сервисов не трогаются.
+func (s *Selector) evictLearn() {
+	now := s.now()
+	for k, e := range s.m {
+		if k.Service == LearnService && !e.confirmed {
+			delete(s.m, k)
+		}
+	}
+	if len(s.m) < maxEntries {
+		return
+	}
+	for k, e := range s.m {
+		if k.Service == LearnService && now.Sub(e.since) > 24*time.Hour {
+			delete(s.m, k)
+		}
+	}
+	s.markDirty()
+}
+
 // Selector выбирает порядок стратегий и запоминает рабочую для каждого Key.
 // Подтверждённые стратегии сохраняются в файл и переживают перезапуск.
 type Selector struct {
@@ -131,6 +157,9 @@ func NewSelector(path string) *Selector {
 func (s *Selector) get(k Key) *entry {
 	e := s.m[k]
 	if e == nil {
+		if k.Service == LearnService && len(s.m) >= maxEntries {
+			s.evictLearn()
+		}
 		e = &entry{demoted: map[string]time.Time{}, hist: map[string]*stratHist{}}
 		s.m[k] = e
 	}
@@ -188,7 +217,10 @@ func (s *Selector) Pick(k Key, all []desync.Strategy, force string) []desync.Str
 	byScore := func(a, b desync.Strategy) int { return score[b.ID] - score[a.ID] }
 	slices.SortStableFunc(proven, byScore)
 	slices.SortStableFunc(demoted, byScore)
-	if len(first) == 0 && len(proven) == 0 && len(rest) > 1 {
+	// Сайты самообучения («*»): порядок как задан — «none» первой, без сдвига
+	// (иначе параллельные соединения к незаблокированному сайту получали бы
+	// разрезы и подделку).
+	if len(first) == 0 && len(proven) == 0 && len(rest) > 1 && k.Service != LearnService {
 		// Рабочей нет: каждое соединение начинает перебор со своей стратегии.
 		r := e.rr % len(rest)
 		e.rr++

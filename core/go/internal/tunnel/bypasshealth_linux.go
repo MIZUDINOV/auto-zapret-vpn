@@ -14,7 +14,9 @@ func bhKeyOf(k bypass.Key) bhKey { return bhKey{Net: k.Net, Service: k.Service, 
 // bypassFailed — соединение группы с обходом не состоялось. Учитывается только
 // в режиме «Обход»: в «Авто» неудачу ведёт память переходов на сервер.
 func (t *Tunnel) bypassFailed(pol *policy.Engine, label policy.Label, dst netip.AddrPort, why string) {
-	if pol == nil || pol.Config().Mode != policy.ModeDirect || label.Service == "" {
+	// Прочие сайты (самообучение) ошибкой на экране не показываем: их много,
+	// и неудача одного сайта — не «обход не работает».
+	if svc, _ := label.BypassKey(); pol == nil || pol.Config().Mode != policy.ModeDirect || svc == "" || svc == policy.LearnService {
 		return
 	}
 	name := label.Name

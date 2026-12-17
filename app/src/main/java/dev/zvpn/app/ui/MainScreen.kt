@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.zvpn.core.NativeCore
+import dev.zvpn.vpn.ServiceSettings
 import dev.zvpn.vpn.Traffic
 import dev.zvpn.vpn.VpnController
 import dev.zvpn.vpn.VpnMode
@@ -48,9 +49,11 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
     val mode by VpnController.mode.collectAsStateWithLifecycle()
     val traffic by VpnController.traffic.collectAsStateWithLifecycle()
     val wg by VpnController.wireGuard.collectAsStateWithLifecycle()
+    val services by VpnController.services.collectAsStateWithLifecycle()
     val coreInfo = remember { NativeCore.version to NativeCore.probeKernel() }
     var modeSheetOpen by rememberSaveable { mutableStateOf(false) }
     var serversOpen by rememberSaveable { mutableStateOf(false) }
+    var servicesOpen by rememberSaveable { mutableStateOf(false) }
     var addServerOpen by rememberSaveable { mutableStateOf(false) }
     var journalOpen by rememberSaveable { mutableStateOf(false) }
 
@@ -72,7 +75,7 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
                 .heightIn(min = maxHeight)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            StatusCard(status, mode, wg.active, conn, traffic)
+            StatusCard(status, mode, wg.active, services, conn, traffic)
 
             // Слайдер и режим опущены ниже центра экрана.
             Spacer(Modifier.weight(1f))
@@ -91,6 +94,8 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
                 conn = conn,
                 onClick = { if (wg.servers.isEmpty()) addServerOpen = true else serversOpen = true },
             )
+            Spacer(Modifier.height(8.dp))
+            ServicesRow(settings = services, onClick = { servicesOpen = true })
 
             Spacer(Modifier.weight(0.4f))
 
@@ -116,6 +121,7 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
         ModePickerSheet(
             current = mode,
             hasServer = wg.active != null,
+            services = services,
             onSelect = VpnController::setMode,
             onAddServer = { addServerOpen = true },
             onDismiss = { modeSheetOpen = false },
@@ -123,6 +129,9 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
     }
     if (serversOpen) {
         ServersSheet(state = wg, activeConn = conn, onAdd = { addServerOpen = true }, onDismiss = { serversOpen = false })
+    }
+    if (servicesOpen) {
+        ServicesSheet(settings = services, onDismiss = { servicesOpen = false })
     }
     if (addServerOpen) {
         AddServerDialog(onDismiss = { addServerOpen = false })
@@ -133,11 +142,18 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
 }
 
 @Composable
-private fun StatusCard(status: VpnStatus, mode: VpnMode, server: WgServer?, conn: WgConnection, traffic: Traffic?) {
+private fun StatusCard(
+    status: VpnStatus,
+    mode: VpnMode,
+    server: WgServer?,
+    services: ServiceSettings,
+    conn: WgConnection,
+    traffic: Traffic?,
+) {
     val (title, subtitle) = when (status) {
         VpnStatus.Stopped -> "Отключено" to "VPN не активен"
         VpnStatus.Starting -> "Подключение…" to "Запуск ядра"
-        is VpnStatus.Running -> "Подключено" to routeText(mode, server)
+        is VpnStatus.Running -> "Подключено" to routeText(mode, server, services)
         is VpnStatus.Error -> "Ошибка" to status.message
     }
     val container = when (status) {
@@ -163,12 +179,18 @@ private fun StatusCard(status: VpnStatus, mode: VpnMode, server: WgServer?, conn
     }
 }
 
-private fun routeText(mode: VpnMode, server: WgServer?): String {
+private fun routeText(mode: VpnMode, server: WgServer?, services: ServiceSettings): String {
     val name = server?.let { "«${it.name}»" } ?: "сервер"
     return when (mode) {
         VpnMode.DIRECT -> "Обход: напрямую через провайдера"
         VpnMode.WIREGUARD -> "Весь трафик через $name"
-        VpnMode.AUTO -> "Авто: YouTube и Instagram с обходом, остальное через $name"
+        VpnMode.AUTO -> {
+            val rest = if (services.learnAuto) "сначала напрямую" else "через $name"
+            when (val names = services.enabledNames.joinToString(" и ")) {
+                "" -> "Авто: весь трафик $rest"
+                else -> "Авто: $names с обходом, остальное $rest"
+            }
+        }
     }
 }
 

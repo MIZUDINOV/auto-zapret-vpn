@@ -23,11 +23,16 @@ internal class ConnectionOwners(context: Context, private val cm: ConnectivityMa
     fun ownerApp(proto: Int, srcIp: String, srcPort: Int, dstIp: String, dstPort: Int): String? {
         val uid = try {
             // Адреса числовые: getByName не делает DNS-запросов.
-            cm.getConnectionOwnerUid(
-                proto,
-                InetSocketAddress(InetAddress.getByName(srcIp), srcPort),
-                InetSocketAddress(InetAddress.getByName(dstIp), dstPort),
-            )
+            val src = InetSocketAddress(InetAddress.getByName(srcIp), srcPort)
+            val dst = InetAddress.getByName(dstIp)
+            var u = cm.getConnectionOwnerUid(proto, src, InetSocketAddress(dst, dstPort))
+            if (u == Process.INVALID_UID && proto == UDP) {
+                // Неподключённый UDP-сокет (QUIC без connect()): у сокета нет
+                // удалённого адреса — ищем по локальному с пустым удалённым.
+                val any = InetAddress.getByName(if (dst is java.net.Inet6Address) "::" else "0.0.0.0")
+                u = cm.getConnectionOwnerUid(proto, src, InetSocketAddress(any, 0))
+            }
+            u
         } catch (_: SecurityException) {
             return null // мы уже не активный VPN
         } catch (_: IllegalArgumentException) {
@@ -35,10 +40,16 @@ internal class ConnectionOwners(context: Context, private val cm: ConnectivityMa
         }
         if (uid == Process.INVALID_UID) return null
         names.get(uid)?.let { return it.ifEmpty { null } }
-        // Для общего UID (несколько пакетов) берём первый; системные UID дают
-        // имя вида «android.uid.system:1000».
-        val pkg = pm.getPackagesForUid(uid)?.firstOrNull() ?: pm.getNameForUid(uid).orEmpty()
+        // Общий UID (несколько пакетов): все через запятую — ядро сверяет
+        // с приложениями сервисов каждый; системные UID дают имя вида
+        // «android.uid.system:1000».
+        val pkg = pm.getPackagesForUid(uid)?.takeIf { it.isNotEmpty() }?.sorted()?.joinToString(",")
+            ?: pm.getNameForUid(uid).orEmpty()
         names.put(uid, pkg)
         return pkg.ifEmpty { null }
+    }
+
+    private companion object {
+        const val UDP = 17 // IPPROTO_UDP
     }
 }

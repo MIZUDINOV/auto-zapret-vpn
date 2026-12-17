@@ -19,6 +19,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"dev.zvpn/core/internal/bypass"
 )
 
 const (
@@ -526,11 +528,44 @@ func (a *FallbackMemory) Forget() (groups, nodes int) {
 	return groups, nodes
 }
 
+// ForgetServices стирает группы и связи этих сервисов; число групп, что шли через сервер.
+func (a *FallbackMemory) ForgetServices(ids []string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for k, e := range a.m {
+		if slices.Contains(ids, k.Service) {
+			if e.active() {
+				n++
+			}
+			delete(a.m, k)
+		}
+	}
+	for k := range a.follow {
+		if slices.Contains(ids, k.Service) {
+			delete(a.follow, k)
+		}
+	}
+	if n > 0 {
+		a.dirty()
+	}
+	return n
+}
+
 func (a *FallbackMemory) entry(k fbKey) *fbEntry {
 	e, ok := a.m[k]
 	if !ok {
 		if len(a.m) >= fbMaxEntries {
-			clear(a.m)
+			// Сначала вытесняем сайты самообучения: их может быть много, и
+			// поток неудач на случайных сайтах не должен стирать память сервисов.
+			for kk := range a.m {
+				if kk.Service == bypass.LearnService {
+					delete(a.m, kk)
+				}
+			}
+			if len(a.m) >= fbMaxEntries {
+				clear(a.m)
+			}
 		}
 		e = &fbEntry{}
 		a.m[k] = e

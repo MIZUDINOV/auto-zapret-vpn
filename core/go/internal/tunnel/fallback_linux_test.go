@@ -4,6 +4,7 @@ package tunnel
 
 import (
 	"context"
+	"dev.zvpn/core/internal/bypass"
 	"errors"
 	"io"
 	"net"
@@ -356,8 +357,34 @@ func TestProbeHost(t *testing.T) {
 		{"api", "youtubei.googleapis.com", true},
 		{"img", "", true},
 	} {
-		if got := probeHost(c.group, c.host); got != c.want {
+		pol, _ := policy.New(policy.Default())
+		if got := probeHost(pol.Group("youtube", c.group), c.host); got != c.want {
 			t.Errorf("probeHost(%q, %q) = %v", c.group, c.host, got)
 		}
+	}
+}
+
+// Узел CDN Instagram (NodeFail=server): отказавший узел — через сервер,
+// группа media и сервис остаются на обходе.
+func TestFbFailNodeServerKeepsGroup(t *testing.T) {
+	tn := fbTunnel(t, policy.ModeAuto, loopOutbound{"127.0.0.1:1"})
+	pol := tn.cfg.Policy.Load()
+	key := bypass.Key{Net: tn.netKey(), Service: "instagram", Group: "media"}
+	for i, ip := range []string{"31.13.66.63", "157.240.0.10", "57.144.1.2", "31.13.72.53"} {
+		tn.fbFail(pol, key, netip.MustParseAddrPort(ip+":443"), "подключение: timeout")
+		if n := tn.fb.NodesActive(); n != i+1 {
+			t.Fatalf("после %d неудач узлов через сервер %d", i+1, n)
+		}
+	}
+	if n := tn.fb.Active(); n != 0 {
+		t.Fatalf("группа media ушла на сервер из-за узлов: активных групп %d", n)
+	}
+	// Для сравнения: группа main (мало узлов) после неудач в разных местах уходит.
+	key.Group = "main"
+	for _, ip := range []string{"57.144.244.192", "157.240.1.1", "31.13.80.1"} {
+		tn.fbFail(pol, key, netip.MustParseAddrPort(ip+":443"), "рукопожатие")
+	}
+	if n := tn.fb.Active(); n != 1 {
+		t.Fatalf("группа main: активных групп %d, ожидалась 1", n)
 	}
 }

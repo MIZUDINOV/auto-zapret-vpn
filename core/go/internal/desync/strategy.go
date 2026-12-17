@@ -139,8 +139,16 @@ func (s Strategy) NeedsHops() bool {
 }
 
 // Parse разбирает строку стратегии.
+// None — первый пакет без приёмов: ClientHello уходит как есть. Первая
+// ступень самообучения для прочих сайтов: большинство не заблокировано, и
+// подделка или разрезы им ни к чему; вердикт и сторож — как у любой стратегии.
+const None = "none"
+
 func Parse(id string) (Strategy, error) {
 	s := Strategy{ID: id}
+	if strings.TrimSpace(id) == None {
+		return Strategy{ID: None}, nil
+	}
 	parts, err := splitTop(strings.TrimSpace(id))
 	if err != nil {
 		return s, err

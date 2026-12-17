@@ -16,7 +16,7 @@ func engine(t testing.TB, c Config) *Engine {
 }
 
 func TestDefaultValid(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	if err := c.Validate(false); err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +30,7 @@ func TestDefaultValid(t *testing.T) {
 }
 
 func TestValidateErrors(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Services[0].Groups[0].Domains = append(c.Services[0].Groups[0].Domains, "bad domain!")
 	c.Services[1].Route = "nowhere"
 	c.Services[2].CIDRs = append(c.Services[2].CIDRs, "300.1.1.0/24")
@@ -48,7 +48,7 @@ func TestValidateErrors(t *testing.T) {
 }
 
 func TestMatchRules(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Services[0].Groups[1].Domains = append(c.Services[0].Groups[1].Domains, "^exact.example", "!m.youtube.com")
 	e := engine(t, c)
 	cases := []struct {
@@ -65,7 +65,7 @@ func TestMatchRules(t *testing.T) {
 		{"m.youtube.com", "", ""}, // исключение
 		{"a.m.youtube.com", "", ""},
 		{"notyoutube.com", "", ""},
-		{"scontent.cdninstagram.com", "instagram", "main"},
+		{"scontent.cdninstagram.com", "instagram", "media"},
 		{"t.me", "telegram", "main"},
 		{"com", "", ""},
 		{"", "", ""},
@@ -79,7 +79,7 @@ func TestMatchRules(t *testing.T) {
 }
 
 func TestClassifyPriority(t *testing.T) {
-	e := engine(t, Default())
+	e := engine(t, testDefault())
 	yt := "com.google.android.youtube"
 
 	// Приложение + SNI своей группы.
@@ -137,7 +137,7 @@ func TestClassifyPriority(t *testing.T) {
 }
 
 func TestDisabledServiceIgnored(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Services[0].Enabled = false
 	e := engine(t, c)
 	if l := e.Classify(Input{App: "com.google.android.youtube", SNI: "www.youtube.com"}); l.Known() {
@@ -146,7 +146,7 @@ func TestDisabledServiceIgnored(t *testing.T) {
 }
 
 func TestCertain(t *testing.T) {
-	e := engine(t, Default())
+	e := engine(t, testDefault())
 	in := Input{DNSNames: []string{"www.youtube.com", "i.ytimg.com"}}
 	if !e.Certain(in, e.Classify(in), false) {
 		t.Fatal("all names YouTube → certain")
@@ -195,11 +195,12 @@ func TestDecideTable(t *testing.T) {
 		// DIRECT
 		{ModeDirect, video, TCP, 443, OutDirect, true, QUICAllow},
 		{ModeDirect, video, UDP, 443, OutDirect, false, QUICReject},
-		{ModeDirect, ytOther, TCP, 443, OutDirect, false, QUICAllow},
+		{ModeDirect, ytOther, TCP, 443, OutDirect, true, QUICAllow}, // сайт вне групп — самообучение
 		{ModeDirect, insta, TCP, 443, OutDirect, true, QUICAllow},
 		{ModeDirect, insta, UDP, 443, OutDirect, false, QUICReject},
 		{ModeDirect, tg, TCP, 443, OutDirect, false, QUICAllow},
-		{ModeDirect, none, TCP, 443, OutDirect, false, QUICAllow},
+		{ModeDirect, none, TCP, 443, OutDirect, true, QUICAllow}, // прочий сайт — самообучение
+		{ModeDirect, none, UDP, 443, OutDirect, false, QUICAllow},
 		// WIREGUARD
 		{ModeWireGuard, video, TCP, 443, OutWG, false, QUICAllow},
 		{ModeWireGuard, video, UDP, 443, OutWG, false, QUICAllow},
@@ -211,11 +212,24 @@ func TestDecideTable(t *testing.T) {
 		{ModeAuto, insta, TCP, 443, OutDirect, true, QUICAllow}, // ТЗ: сначала обход, при неудаче — сервер
 		{ModeAuto, insta, UDP, 443, OutDirect, false, QUICReject},
 		{ModeAuto, tg, TCP, 443, OutWG, false, QUICAllow},
-		{ModeAuto, none, TCP, 443, OutWG, false, QUICAllow},
+		{ModeAuto, none, TCP, 443, OutWG, false, QUICAllow}, // ТЗ: остальное через сервер
 	}
-	for i, r := range rows {
-		c := Default()
+	// AUTO с «Прочие сайты: сначала напрямую».
+	noneVia := none
+	noneVia.ViaServer = "обход не работает"
+	learnRows := []row{
+		{ModeAuto, none, TCP, 443, OutDirect, true, QUICAllow},
+		{ModeAuto, noneVia, TCP, 443, OutWG, false, QUICAllow},
+		{ModeAuto, none, UDP, 443, OutDirect, false, QUICAllow}, // QUIC прочего сайта — тоже напрямую
+		{ModeAuto, noneVia, UDP, 443, OutWG, false, QUICAllow},
+		{ModeAuto, ytOther, TCP, 443, OutDirect, true, QUICAllow},
+		{ModeAuto, tg, TCP, 443, OutWG, false, QUICAllow}, // маршрут сервиса wg — сервер
+		{ModeAuto, video, TCP, 443, OutDirect, true, QUICAllow},
+	}
+	for i, r := range append(rows, learnRows...) {
+		c := testDefault()
 		c.Mode = r.mode
+		c.LearnAuto = i >= len(rows)
 		e := engine(t, c)
 		d := e.Decide(r.in, e.Classify(r.in), r.proto, r.port)
 		if d.Out != r.out || d.Bypass != r.bypass || d.QUIC != r.quic {
@@ -225,7 +239,7 @@ func TestDecideTable(t *testing.T) {
 }
 
 func TestDecideBlock(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Services[2].Route = RouteBlock
 	e := engine(t, c)
 	l := e.Classify(Input{App: "org.telegram.messenger"})
@@ -244,7 +258,7 @@ func TestDecideBlock(t *testing.T) {
 }
 
 func TestDecideDirectWGNote(t *testing.T) {
-	e := engine(t, Default())
+	e := engine(t, testDefault())
 	in := Input{App: "org.telegram.messenger"}
 	d := e.Decide(in, e.Classify(in), TCP, 443)
 	if d.Out != OutDirect || d.Note == "" {
@@ -253,7 +267,7 @@ func TestDecideDirectWGNote(t *testing.T) {
 }
 
 func TestSniffPortsAndSummary(t *testing.T) {
-	e := engine(t, Default())
+	e := engine(t, testDefault())
 	if !e.SniffPort(443) || !e.SniffPort(80) || e.SniffPort(22) {
 		t.Fatal("sniff ports")
 	}
@@ -266,7 +280,7 @@ func TestSniffPortsAndSummary(t *testing.T) {
 }
 
 func BenchmarkClassify(b *testing.B) {
-	e := engine(b, Default())
+	e := engine(b, testDefault())
 	inputs := []Input{
 		{App: "com.google.android.youtube", SNI: "rr3---sn-abcdefg.googlevideo.com"},
 		{SNI: "www.example.com", DNSNames: []string{"edge-1.example.net", "www.example.com"}, Dst: netip.MustParseAddr("93.184.216.34")},
@@ -283,7 +297,7 @@ func BenchmarkClassify(b *testing.B) {
 
 // SNI главнее DNS: www.google.com на общем с YouTube IP — не YouTube.
 func TestSNIBeatsDNS(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Mode = ModeAuto
 	e := engine(t, c)
 	in := Input{SNI: "www.google.com", DNSNames: []string{"youtube.com", "www.google.com"}}
@@ -308,7 +322,7 @@ func TestSNIBeatsDNS(t *testing.T) {
 
 // Встроенный плеер YouTube в Telegram: обход и правило QUIC от YouTube.
 func TestEmbeddedForeignService(t *testing.T) {
-	e := engine(t, Default())
+	e := engine(t, testDefault())
 	in := Input{App: "org.telegram.messenger", SNI: "rr1---sn-x.googlevideo.com"}
 	l := e.Classify(in)
 	if l.Service != "youtube" || l.Group != "video" {
@@ -322,7 +336,7 @@ func TestEmbeddedForeignService(t *testing.T) {
 // QUIC приложения YouTube к адресу без имени — reject (самое строгое правило сервиса).
 func TestAppQUICWithoutName(t *testing.T) {
 	for _, mode := range []Mode{ModeDirect, ModeAuto} {
-		c := Default()
+		c := testDefault()
 		c.Mode = mode
 		e := engine(t, c)
 		in := Input{App: "com.google.android.youtube", Dst: netip.MustParseAddr("173.194.1.1")}
@@ -339,7 +353,7 @@ func TestAppQUICWithoutName(t *testing.T) {
 
 // QUIC по одним DNS-именам отклоняется, только если все имена IP — в группах с reject.
 func TestQUICRejectNeedsAllNames(t *testing.T) {
-	e := engine(t, Default())
+	e := engine(t, testDefault())
 	all := Input{DNSNames: []string{"www.youtube.com", "i.ytimg.com"}}
 	if d := e.Decide(all, e.Classify(all), UDP, 443); d.QUIC != QUICReject {
 		t.Fatalf("all youtube: %s", d.QUIC)
@@ -352,7 +366,7 @@ func TestQUICRejectNeedsAllNames(t *testing.T) {
 
 // Блокировка на SYN по одним DNS-именам — только на портах без чтения первого пакета.
 func TestCertainSniffable(t *testing.T) {
-	e := engine(t, Default())
+	e := engine(t, testDefault())
 	in := Input{DNSNames: []string{"www.youtube.com"}}
 	l := e.Classify(in)
 	if e.Certain(in, l, true) {
@@ -365,7 +379,7 @@ func TestCertainSniffable(t *testing.T) {
 
 // Исключение родителя побеждает более точное включение.
 func TestParentExclusionWins(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Services[0].Groups[1].Domains = append(c.Services[0].Groups[1].Domains, "!l.google.com")
 	e := engine(t, c)
 	if l := e.Classify(Input{SNI: "youtube-ui.l.google.com"}); l.Known() {
@@ -374,7 +388,7 @@ func TestParentExclusionWins(t *testing.T) {
 }
 
 func TestMappedV6CIDR(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Services[2].CIDRs = []string{"::ffff:91.108.4.0/118"}
 	e := engine(t, c)
 	if l := e.Classify(Input{Dst: netip.MustParseAddr("91.108.4.5")}); l.Service != "telegram" {
@@ -383,7 +397,7 @@ func TestMappedV6CIDR(t *testing.T) {
 }
 
 func TestGgphtOnlyYouTubeHosts(t *testing.T) {
-	e := engine(t, Default())
+	e := engine(t, testDefault())
 	if l := e.Classify(Input{SNI: "lh3.ggpht.com"}); l.Known() {
 		t.Fatalf("Play image host labeled YouTube: %v", l)
 	}
@@ -393,7 +407,7 @@ func TestGgphtOnlyYouTubeHosts(t *testing.T) {
 }
 
 func TestAutoSummaryAndDefaultRoute(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Mode = ModeAuto
 	e := engine(t, c)
 	if !strings.Contains(e.Summary(), "без метки → через сервер") {
@@ -407,8 +421,8 @@ func TestAutoSummaryAndDefaultRoute(t *testing.T) {
 
 // Все стратегии по умолчанию разбираются модулем обхода (иначе они молча пропадают).
 func TestDefaultStrategiesAreValid(t *testing.T) {
-	ids := Default().Bypass.Strategies
-	for _, s := range Default().Services {
+	ids := testDefault().Bypass.Strategies
+	for _, s := range testDefault().Services {
 		for _, g := range s.Groups {
 			ids = append(ids, g.Strategies...)
 		}
@@ -422,7 +436,7 @@ func TestDefaultStrategiesAreValid(t *testing.T) {
 
 // Группа со своим списком берёт его; явный список пользователя действует на все группы.
 func TestGroupStrategies(t *testing.T) {
-	e, err := New(Default())
+	e, err := New(testDefault())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +449,7 @@ func TestGroupStrategies(t *testing.T) {
 	if a := e.Strategies(api); len(a) != 3 || a[0] != "longsplit" {
 		t.Fatalf("api: %v", a)
 	}
-	if g := e.Strategies(ig); g[0] != Default().Bypass.Strategies[0] {
+	if g := e.Strategies(ig); g[0] != testDefault().Bypass.Strategies[0] {
 		t.Fatalf("instagram: %v", g)
 	}
 	if !e.OwnStrategies(video) || !e.OwnStrategies(api) || e.OwnStrategies(ig) || e.OwnStrategies(Label{}) {

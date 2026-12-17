@@ -402,3 +402,19 @@ func TestDecoyTemplateFake(t *testing.T) {
 		t.Fatal("tpl on split")
 	}
 }
+
+// «none» — ClientHello одной частью, без приёмов.
+func TestNoneStrategy(t *testing.T) {
+	s, err := Parse(None)
+	if err != nil || len(s.Steps) != 0 || s.HasFake() || s.NeedsHost() || s.NeedsHops() {
+		t.Fatalf("parse none: %+v %v", s, err)
+	}
+	raw, h := fixture(t, "tls_clienthello_vk_com_kyber")
+	p, err := Resolve(s, raw, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Lost() != 0 || len(p.Cuts) != 0 || len(p.OOB) != 0 || !bytes.Equal(p.Data, raw) {
+		t.Fatalf("plan none: cuts=%v lost=%d same=%v", p.Cuts, p.Lost(), bytes.Equal(p.Data, raw))
+	}
+}

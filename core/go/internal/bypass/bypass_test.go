@@ -535,3 +535,32 @@ func TestBPrimeEarlyVerdict(t *testing.T) {
 		t.Fatalf("verdict after %v (want after RTO-retransmit, well before response wait)", took)
 	}
 }
+
+// Сайт самообучения: «none» первой у каждого соединения (без сдвига перебора),
+// пока она не понижена неудачей.
+func TestSelectorLearnKeepsNoneFirst(t *testing.T) {
+	s := NewSelector("")
+	var all []desync.Strategy
+	for _, id := range []string{"none", "tlsrec(s+1)", "longsplit"} {
+		st, err := desync.Parse(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, st)
+	}
+	k := Key{Net: "wifi:x", Service: LearnService, Group: "example.com"}
+	for i := 0; i < 3; i++ {
+		if got := s.Pick(k, all, ""); got[0].ID != "none" {
+			t.Fatalf("соединение %d: первой %s", i, got[0].ID)
+		}
+	}
+	s.Report(k, "none", FailUnacked)
+	if got := s.Pick(k, all, ""); got[0].ID == "none" {
+		t.Fatal("после неудачи «none» всё ещё первая")
+	}
+	// Для групп сервисов сдвиг перебора остаётся.
+	g := Key{Net: "wifi:x", Service: "youtube", Group: "api"}
+	if a, b := s.Pick(g, all, ""), s.Pick(g, all, ""); a[0].ID == b[0].ID {
+		t.Fatal("у группы сервиса перебор без сдвига")
+	}
+}

@@ -22,12 +22,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import dev.zvpn.vpn.ServiceSettings
 import dev.zvpn.vpn.VpnMode
 import kotlinx.coroutines.launch
 
 private data class ModeInfo(val title: String, val description: String)
 
-private fun VpnMode.info(): ModeInfo = when (this) {
+private fun VpnMode.info(services: ServiceSettings = ServiceSettings()): ModeInfo = when (this) {
     VpnMode.WIREGUARD -> ModeInfo(
         "WireGuard",
         "Весь трафик идёт через ваш сервер.",
@@ -39,9 +40,23 @@ private fun VpnMode.info(): ModeInfo = when (this) {
     )
     VpnMode.AUTO -> ModeInfo(
         "Авто",
-        "YouTube и Instagram сначала напрямую с обходом, при неудаче — через WireGuard. " +
-            "Остальной трафик — через WireGuard.",
+        autoDescription(services),
     )
+}
+
+/** Описание «Авто» по включённым сервисам (экран «Сервисы»). */
+private fun autoDescription(s: ServiceSettings): String {
+    val names = s.enabledNames.joinToString(" и ")
+    val rest = if (s.learnAuto) {
+        "сначала напрямую с самообучением обхода, при неудаче — через WireGuard"
+    } else {
+        "через WireGuard"
+    }
+    return if (names.isEmpty()) {
+        "Весь трафик — $rest."
+    } else {
+        "$names сначала напрямую с обходом, при неудаче — через WireGuard. Остальной трафик — $rest."
+    }
 }
 
 /** Строка с выбранным режимом под слайдером; нажатие открывает выбор режима. */
@@ -83,6 +98,7 @@ fun ModeRow(mode: VpnMode, enabled: Boolean, onClick: () -> Unit, modifier: Modi
 fun ModePickerSheet(
     current: VpnMode,
     hasServer: Boolean,
+    services: ServiceSettings,
     onSelect: (VpnMode) -> Unit,
     onAddServer: () -> Unit,
     onDismiss: () -> Unit,
@@ -101,7 +117,7 @@ fun ModePickerSheet(
                 modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp),
             )
             VpnMode.entries.forEach { m ->
-                val info = m.info()
+                val info = m.info(services)
                 val available = !m.needsServer || hasServer
                 Row(
                     Modifier

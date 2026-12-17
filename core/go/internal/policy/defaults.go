@@ -12,7 +12,7 @@ var apiImgStrategies = []string{
 
 // DefaultsVersion увеличивается при каждом изменении умолчаний: приложение
 // видит, что умолчания обновились, и сливает с ними сохранённые правки.
-const DefaultsVersion = 8
+const DefaultsVersion = 9
 
 // Default — настройки по умолчанию.
 //
@@ -36,7 +36,12 @@ func Default() Config {
 						"tlsrec(sld+3)+fake(-1,tpl)",
 						"tlsrec(endhost-5)+fake(-1,tpl)",
 						"fake(s+1)+disorder(sld+2)",
-					}, Together: []string{"api"}},
+					}, Together: []string{"api"},
+						// Узлы раздачи: много, взаимозаменяемы; отказавший — карантин
+						// (через сервер кэш-узлы провайдера не отдают ничего), строгий
+						// сторож видео, подтверждение — 64 КБ.
+						NodeHost: []string{"r*---sn-*.googlevideo.com"},
+						NodeFail: NodeFailQuarantine, ConfirmKB: 64, Media: true},
 					{ID: "api", QUIC: QUICReject, Domains: []string{
 						"youtube.com", "youtu.be", "yt.be", "youtube-nocookie.com", "youtubekids.com",
 						"youtubei.googleapis.com", "youtube.googleapis.com",
@@ -50,7 +55,6 @@ func Default() Config {
 				},
 			},
 			{
-				// Instagram (свой TLS Fizz и QUIC mvfst) замерами ещё не проверен — этап 4.
 				// ТЗ: в «Авто» Instagram, как YouTube, сначала пробует прямой обход,
 				// при неудаче — сервер (переход незаметен приложению, AUTO→сервер);
 				// в «Обходе» — только напрямую. QUIC напрямую отклоняется, чтобы
@@ -59,30 +63,14 @@ func Default() Config {
 				ID: "instagram", Name: "Instagram", Enabled: true, Route: RouteBypass,
 				Apps: []string{"com.instagram.android", "com.instagram.lite"},
 				Groups: []Group{
-					{ID: "main", QUIC: QUICReject, Domains: []string{"instagram.com", "cdninstagram.com"}},
-					{ID: "cdn", QUIC: QUICReject, Domains: []string{"fbcdn.net"}},
+					{ID: "main", QUIC: QUICReject, Domains: []string{"instagram.com"}},
+					// Медиа (фото, видео, Reels): узлы CDN, часть закрыта по IP или
+					// не отвечает (2026-12-17: 31.13.66.63 — ни напрямую, ни через
+					// сервер). Отказавший узел — через сервер, группа и API — на обходе.
+					{ID: "media", QUIC: QUICReject, Domains: []string{"cdninstagram.com", "fbcdn.net"},
+						NodeHost: []string{"scontent*.cdninstagram.com", "scontent*.fbcdn.net", "*.fna.fbcdn.net"},
+						NodeFail: NodeFailServer},
 					{ID: "aux", QUIC: QUICReject, Domains: []string{"facebook.com", "fbsbx.com"}},
-				},
-			},
-			{
-				// На тестовой сети заблокирован по IP: обход невозможен, нужен WireGuard.
-				// В режиме DIRECT идёт напрямую (как без VPN).
-				ID: "telegram", Name: "Telegram", Enabled: true, Route: RouteWG,
-				Apps: []string{"org.telegram.messenger", "org.telegram.messenger.web",
-					"org.thunderdog.challegram", "org.telegram.plus"},
-				Groups: []Group{
-					{ID: "main", QUIC: QUICAllow, Domains: []string{
-						"telegram.org", "t.me", "telegram.me", "telegra.ph", "telesco.pe", "tdesktop.com",
-					}},
-				},
-				// Запасной признак для трафика не из приложения Telegram.
-				// Сверено с https://core.telegram.org/resources/cidr.txt 2026-12-13.
-				CIDRs: []string{
-					"91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22",
-					"91.108.16.0/22", "91.108.20.0/22", "91.108.56.0/22", "149.154.160.0/20",
-					"185.76.151.0/24",
-					"2001:67c:4e8::/48", "2001:b28:f23c::/48", "2001:b28:f23d::/48",
-					"2001:b28:f23f::/48", "2a0a:f280::/32",
 				},
 			},
 		},
@@ -111,6 +99,19 @@ func Default() Config {
 				"disorder(1)",
 				"fake(-1)",
 				"tlsrec(s+1)+oob(s+1)",
+			},
+			// Прочие сайты (самообучение): сначала без приёмов, затем дешёвые
+			// разрезы без потерь, затем disorder и подделка (по zapret/GoodbyeDPI:
+			// агрессивные приёмы на незаблокированных сайтах вредны).
+			LearnStrategies: []string{
+				"none",
+				"tlsrec(s+1)",
+				"longsplit",
+				"oob(1)+tlsrec(endhost-5)",
+				"split(1,s+1,s+4,sld-2,midsld,sld+2,endhost-1)",
+				"disorder(1)",
+				"tlsrec(sld+3)+fake(-1,tpl)",
+				"fake(s+1)+disorder(sld+2)",
 			},
 			BudgetMs:      4000, // приёмы с TTL ждут повтора ядра: до ~1 с на попытку
 			MaxAttempts:   3,

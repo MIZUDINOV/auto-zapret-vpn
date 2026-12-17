@@ -40,13 +40,13 @@ func nodeModes(wm policy.Watch) (q, c nodehealth.Mode) {
 	return nodehealth.ParseMode(wm.Quarantine, nodehealth.On), nodehealth.ParseMode(wm.Chronic, nodehealth.Off)
 }
 
-// allVideoNodes — все DNS-имена IP — узлы раздачи видео (иначе отказ на SYN недопустим).
-func allVideoNodes(names []string) bool {
+// allNodes — все DNS-имена IP — узлы раздачи группы (иначе отказ на SYN недопустим).
+func allNodes(g *policy.Group, names []string) bool {
 	if len(names) == 0 {
 		return false
 	}
 	for _, n := range names {
-		if !isVideoNode(n) {
+		if !g.IsNode(n) {
 			return false
 		}
 	}
@@ -61,7 +61,8 @@ func (t *Tunnel) admitNode(nc *nodeCtx, pol *policy.Engine, in policy.Input, lab
 		return false
 	}
 	names := in.DNSNames
-	if !(dec.Bypass && label.Group == "video" && !in.DNSPartial && allVideoNodes(names)) {
+	g := pol.Group(label.Service, label.Group)
+	if !(dec.Bypass && g.IsMedia() && !in.DNSPartial && allNodes(g, names)) {
 		// Наш DNS этот адрес не выдавал (у приложения свой кэш DNS): имя узла —
 		// по SNI прошлых соединений к этому IP (на GGC имя ↔ IP один к одному).
 		h := t.videoHost(t.netKey(), dst.Addr())
@@ -103,9 +104,9 @@ func (t *Tunnel) admitNode(nc *nodeCtx, pol *policy.Engine, in policy.Input, lab
 
 // nodeSeen — SNI соединения (каноническое имя записи). Соединение к видеоузлу,
 // не опознанному на SYN (без DNS-имён), берётся на учёт здесь — без отказа.
-func (t *Tunnel) nodeSeen(nc *nodeCtx, pol *policy.Engine, dst netip.AddrPort, host string) {
+func (t *Tunnel) nodeSeen(nc *nodeCtx, pol *policy.Engine, label policy.Label, dst netip.AddrPort, host string) {
 	s := t.cfg.Nodes
-	if s == nil || !isVideoNode(host) {
+	if g := pol.Group(label.Service, label.Group); s == nil || !g.IsMedia() || !g.IsNode(host) {
 		return
 	}
 	if !nc.ok {

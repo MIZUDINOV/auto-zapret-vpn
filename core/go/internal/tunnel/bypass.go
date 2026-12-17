@@ -757,7 +757,8 @@ type bypassWatch struct {
 }
 
 func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, remote net.Conn, flow *relay.Flow, host string, wm policy.Watch, nc *nodeCtx) *bypassWatch {
-	strict := key.Group == "video" && isVideoNode(host)
+	g := t.groupOf(key.Service, key.Group)
+	strict := g.IsMedia() && g.IsNode(host) // узел раздачи видео (policy.Group.Media)
 	// Этап 1: поздние запросы узлов видео по умолчанию судятся в тени (observe).
 	episodes, _ := ParseMode(wm.Episodes, ModeObserve)
 	// Этап 3: быстрый D2-заголовки по умолчанию в тени (только узлы видео, ниже).
@@ -796,11 +797,6 @@ func (t *Tunnel) newBypassWatch(key bypass.Key, id string, dst netip.AddrPort, r
 		node: nc}
 	w.ttfbMs.Store(-1)
 	return w
-}
-
-// isVideoNode — узел раздачи видео (не redirector и не прочие *.googlevideo.com).
-func isVideoNode(host string) bool {
-	return strings.HasSuffix(host, ".googlevideo.com") && strings.Contains(host, "---sn-")
 }
 
 // observeUp / observeDown — наблюдатели relay (вверх — без ClientHello: он ушёл в Establish).
@@ -1220,10 +1216,18 @@ func (w *bypassWatch) tcpView() tcpView {
 }
 
 func (t *Tunnel) confirmNeed(k bypass.Key) int64 {
-	if k.Group == "video" {
-		return confirmVideo
+	if b := t.groupOf(k.Service, k.Group).ConfirmBytes(); b > 0 {
+		return int64(b) // policy.Group.ConfirmKB (видео YouTube — 64 КБ)
 	}
 	return confirmOther
+}
+
+// groupOf — свойства группы в текущих настройках (nil — нет такой группы).
+func (t *Tunnel) groupOf(service, group string) *policy.Group {
+	if p := t.cfg.Policy.Load(); p != nil {
+		return p.Group(service, group)
+	}
+	return nil
 }
 
 // afterBypass — итог соединения с обходом (episodeTracker.End): сервер оборвал
@@ -1345,6 +1349,9 @@ func (t *Tunnel) bypassDead(w *bypassWatch, kind deathKind, detail string, since
 // noteLaterTTFB / d2LaterFor — замеры и срок D2 поздних запросов (№≥2) сети и
 // группы: только настоящие ответы (без цензурированных), p99 × 1,5.
 func (t *Tunnel) noteLaterTTFB(k bypass.Key, d time.Duration) {
+	if k.Service == bypass.LearnService {
+		return // сайты самообучения: их много, кольца групп сервисов не вытесняем
+	}
 	t.noteTTFB(bypass.Key{Net: k.Net, Group: k.Group + "|later"}, d)
 }
 
@@ -1357,12 +1364,18 @@ func (t *Tunnel) d2LaterFor(k bypass.Key) time.Duration {
 // noteTTFBCensored — ответа не дождались за d: «TTFB не меньше d». Пишется
 // несколько раз, чтобы срок D2 быстро вырос, если он оказался мал.
 func (t *Tunnel) noteTTFBCensored(k bypass.Key, d time.Duration) {
+	if k.Service == bypass.LearnService {
+		return // сайты самообучения: их много, кольца групп сервисов не вытесняем
+	}
 	for range 4 {
 		t.noteTTFB(k, d)
 	}
 }
 
 func (t *Tunnel) noteTTFB(k bypass.Key, d time.Duration) {
+	if k.Service == bypass.LearnService {
+		return // сайты самообучения: их много, кольца групп сервисов не вытесняем
+	}
 	t.hopsMu.Lock()
 	defer t.hopsMu.Unlock()
 	key := k.Net + "|" + k.Group
@@ -1537,5 +1550,7 @@ func (t *Tunnel) confirm(key bypass.Key, id string) {
 	t.cfg.Stats.BypassConfirmed.Add(1)
 	t.cfg.Selector.Confirm(key, id)
 	t.fbSuccess(key) // AUTO: обход работает (данными, а не одним ServerHello)
-	t.bh.ok(bhKeyOf(key))
+	if key.Service != bypass.LearnService {
+		t.bh.ok(bhKeyOf(key))
+	}
 }

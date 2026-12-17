@@ -388,3 +388,23 @@ func TestFallbackForget(t *testing.T) {
 		t.Fatal("after Forget everything starts with bypass")
 	}
 }
+
+// Включатель сервиса стирает только его память.
+func TestFallbackForgetServices(t *testing.T) {
+	a := newFallbackMemory(nil)
+	yt := fbKey{Net: "n", Service: "youtube", Group: "video"}
+	ig := fbKey{Net: "n", Service: "instagram", Group: "main"}
+	for _, k := range []fbKey{yt, ig} {
+		a.Fail(k, "1.1.1.0/24", "x", false)
+		a.Fail(k, "2.2.2.0/24", "x", false)
+	}
+	if a.Active() != 2 {
+		t.Fatalf("активных %d", a.Active())
+	}
+	if n := a.ForgetServices([]string{"instagram"}); n != 1 || a.Active() != 1 {
+		t.Fatalf("забыто %d, активных %d", n, a.Active())
+	}
+	if v, _ := a.Route(yt); v == "" {
+		t.Fatal("память YouTube стёрта")
+	}
+}

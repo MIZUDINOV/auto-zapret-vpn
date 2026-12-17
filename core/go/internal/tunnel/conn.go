@@ -439,7 +439,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	// Обход — только для целого ClientHello: недочитанный сервер всё равно не примет.
 	if dec.Bypass && out != policy.OutWG && first.Kind == sniff.KindTLS && first.Host != "" && first.Hello.Complete && !first.Incomplete &&
 		len(serverFirst) == 0 && t.cfg.Selector != nil {
-		bypassKey = bypass.Key{Net: t.netKey(), Service: label.Service, Group: label.Group}
+		bypassKey = bypassKeyOf(t.netKey(), label)
 		autoFB := t.autoFB(pol)
 		if autoFB && spare == nil {
 			// Запасной путь через сервер на время обхода: при неудаче переход без
@@ -495,6 +495,20 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			st.AutoSwitchMsSum.Add(total.Milliseconds())
 			logx.Infof("%s обход [%s] %s: %s → сервер за %d мс (%s) — переход за %d мс от SYN, приложению ещё ничего не отдано, TLS продолжится через сервер",
 				fbTag, who(label, in.App), dst, info, time.Since(t0).Milliseconds(), how, total.Milliseconds())
+		case dec.Learn && pol.Config().Mode == policy.ModeDirect && bctx.Err() == nil && sess.reset.Load() == nil:
+			// Самообучение в DIRECT: ни одна ступень не прошла (медленный сервер,
+			// законный alert) — соединение как есть, без приёмов, как шло до
+			// самообучения (первый пакет обход не трогает); сервер не используется.
+			c, err := t.dial(policy.OutDirect, dst)
+			if err != nil {
+				logx.Infof("обход [%s] %s: %s, и прямое подключение как есть не удалось (%v) → RST приложению", who(label, in.App), dst, info, err)
+				relay.Abort(client)
+				return
+			}
+			remote, serverFirst = c, nil
+			box.Store(remote)
+			logx.Every("learn-plain "+bypassKey.Group, 30*time.Second, logx.Info,
+				"обход [%s] %s: %s → самообучение: соединение как есть, без приёмов", who(label, in.App), dst, info)
 		default:
 			why := "режим DIRECT: на сервер не переключаемся"
 			switch {
@@ -532,7 +546,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	watchDone := make(chan struct{}) // сторож вышел: его последние события учтены
 	var watch *bypassWatch
 	if winner != "" {
-		t.nodeSeen(&nc, pol, dst, first.Host)
+		t.nodeSeen(&nc, pol, label, dst, first.Host)
 		watch = t.newBypassWatch(bypassKey, winner, dst, remote, &sess.flow, first.Host, pol.Watch(), &nc)
 		go func() {
 			defer close(watchDone)
@@ -546,7 +560,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	}
 	skipUp := len(first.Raw) // ClientHello без обхода — не запрос приложения
 	var sw *serverWatch      // AUTO: соединение через сервер к узлу видео
-	if out == policy.OutWG && multiNodeGroup(label.Group) && t.autoFB(pol) {
+	if out == policy.OutWG && pol.Group(label.Service, label.Group).IsMedia() && t.autoFB(pol) {
 		sw = &serverWatch{}
 		if len(first.Raw) > 0 && len(serverFirst) == 0 {
 			// ClientHello уйдёт через сервер первым (skipUp: в observeUp его

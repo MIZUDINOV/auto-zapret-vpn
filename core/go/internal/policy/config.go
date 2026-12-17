@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"path"
 	"slices"
 	"strings"
 )
@@ -62,7 +63,32 @@ type Group struct {
 	// выдаёт ссылки на видео под адрес, с которого спрашивали, — через сервер
 	// кэш-узлы провайдера не отдают ничего).
 	Together []string `json:"together,omitempty"`
+	// NodeHost — шаблоны имён узлов раздачи группы (path.Match: «*» — любые
+	// символы, включая точки, например «r*---sn-*.googlevideo.com»). Узлов много и они
+	// взаимозаменяемы: отказ узла — не отказ группы (NodeFail). Пусто — у
+	// группы немного узлов (API, картинки).
+	NodeHost []string `json:"nodeHost,omitempty"`
+	// NodeFail — что делать в AUTO с узлом раздачи, у которого не прошёл обход:
+	//   quarantine — отказ на SYN, приложение берёт другой узел напрямую; через
+	//                сервер узел не ведём (YouTube: кэш-узлы провайдера через
+	//                сервер не отдают ничего);
+	//   server     — узел через сервер с первой неудачи (Instagram: часть узлов
+	//                CDN закрыта по IP), группа при этом остаётся на обходе.
+	// Пусто при NodeHost — server.
+	NodeFail string `json:"nodeFail,omitempty"`
+	// ConfirmKB — сколько КБ ответа подтверждают стратегию данными (0 — 32).
+	ConfirmKB int `json:"confirmKB,omitempty"`
+	// Media — строгий сторож узлов раздачи видео (служебные записи — не ответ,
+	// суд каждого запроса, Onesie, здоровье узлов) и сторож пути через сервер.
+	// Подобран замерами под YouTube; только вместе с NodeHost.
+	Media bool `json:"media,omitempty"`
 }
+
+// Режимы Group.NodeFail.
+const (
+	NodeFailQuarantine = "quarantine"
+	NodeFailServer     = "server"
+)
 
 // Service — сервис из списка ТЗ («серверы, ключи, список сервисов и параметры
 // обхода задаются настройками»).
@@ -89,12 +115,15 @@ type Service struct {
 
 // Bypass — параметры модуля обхода (этап 3). Пороги детекторов добавятся там же.
 type Bypass struct {
-	Strategies    []string `json:"strategies"`    // по порядку проверки, ID стратегий
-	BudgetMs      int      `json:"budgetMs"`      // бюджет на установку одного соединения
-	MaxAttempts   int      `json:"maxAttempts"`   // попыток на соединение
-	SniffPorts    []int    `json:"sniffPorts"`    // где читать первый пакет приложения
-	FirstReadMs   int      `json:"firstReadMs"`   // сколько ждать конца первого пакета
-	MaxFirstBytes int      `json:"maxFirstBytes"` // предел первого пакета
+	Strategies []string `json:"strategies"` // по порядку проверки, ID стратегий
+	// LearnStrategies — для сайтов без профиля (самообучение): от лёгких к
+	// тяжёлым, первая — «none» (без приёмов): большинство сайтов не заблокировано.
+	LearnStrategies []string `json:"learnStrategies,omitempty"`
+	BudgetMs        int      `json:"budgetMs"`      // бюджет на установку одного соединения
+	MaxAttempts     int      `json:"maxAttempts"`   // попыток на соединение
+	SniffPorts      []int    `json:"sniffPorts"`    // где читать первый пакет приложения
+	FirstReadMs     int      `json:"firstReadMs"`   // сколько ждать конца первого пакета
+	MaxFirstBytes   int      `json:"maxFirstBytes"` // предел первого пакета
 	// Watch — режимы сторожа эпизодов и кэша здоровья узлов. Соединения при
 	// смене не сбрасываются: Changes параметры обхода не сравнивает.
 	Watch Watch `json:"watch,omitzero"`
@@ -237,6 +266,11 @@ type Config struct {
 	DefaultRoute    Route     `json:"defaultRoute"` // для соединений без метки сервиса
 	Services        []Service `json:"services"`
 	Bypass          Bypass    `json:"bypass"`
+	// LearnAuto — режим AUTO: сайты без профиля сервиса (браузер, прочие
+	// приложения) сначала идут напрямую с самообучением обхода, а не через
+	// сервер (ТЗ: «остальной трафик — через WireGuard», поэтому по умолчанию
+	// выключено). В режиме DIRECT самообучение включено всегда.
+	LearnAuto bool `json:"learnAuto,omitempty"`
 	// ForceStrategy — отладка: одна стратегия для всех соединений с обходом.
 	// Только в памяти, в JSON не сохраняется.
 	ForceStrategy string `json:"-"`
@@ -297,6 +331,22 @@ func (c Config) Validate(wgAvailable bool) error {
 				if _, _, err := parseRule(d); err != nil {
 					add("сервис %s/%s: %v", s.ID, g.ID, err)
 				}
+			}
+			for _, p := range g.NodeHost {
+				if _, err := path.Match(p, ""); err != nil || p == "" {
+					add("сервис %s/%s: неверный шаблон узла %q", s.ID, g.ID, p)
+				}
+			}
+			switch g.NodeFail {
+			case "", NodeFailQuarantine, NodeFailServer:
+			default:
+				add("сервис %s/%s: неверный nodeFail %q (quarantine|server)", s.ID, g.ID, g.NodeFail)
+			}
+			if g.ConfirmKB != 0 && (g.ConfirmKB < 16 || g.ConfirmKB > 1024) {
+				add("сервис %s/%s: confirmKB вне 16..1024: %d", s.ID, g.ID, g.ConfirmKB)
+			}
+			if g.Media && len(g.NodeHost) == 0 {
+				add("сервис %s/%s: media только вместе с nodeHost", s.ID, g.ID)
 			}
 
 		}

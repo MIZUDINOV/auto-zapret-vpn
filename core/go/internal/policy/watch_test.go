@@ -10,7 +10,7 @@ import (
 // Умолчания этапа 0: все режимы пустые (= off), deathDemotes=false, в JSON
 // поля watch нет.
 func TestWatchDefaults(t *testing.T) {
-	d := Default()
+	d := testDefault()
 	if w := d.Bypass.Watch; w.Episodes != "" || w.HeadersKill != "" || w.LateStall != "" || w.Quarantine != "" ||
 		w.Chronic != "" || w.Sweep != "" || len(w.NodeExempt) != 0 || w.DeathDemotes ||
 		w.OnesieCut != "" || w.OnesieCutMs != 0 || w.OnesieCutAll || w.PathProbe != "" || w.OnesieSpare != "" ||
@@ -27,7 +27,7 @@ func TestWatchDefaults(t *testing.T) {
 
 // Правки накладываются по одному полю; nil — значение умолчаний остаётся.
 func TestWatchOverrideByField(t *testing.T) {
-	def := Default()
+	def := testDefault()
 	def.Bypass.Watch = Watch{Episodes: WatchObserve, HeadersKill: WatchObserve, Sweep: WatchObserve,
 		NodeExempt: []string{"4---sn-x"}}
 	c, warn := Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{
@@ -87,7 +87,7 @@ func TestWatchValidate(t *testing.T) {
 		{LateStall: WatchOff, NodeExempt: []string{"176.59.62.209", "2a00:1450::1", "rr4---sn-x.googlevideo.com", "4---sn-x"}},
 	}
 	for _, w := range good {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch = w
 		if err := c.Validate(false); err != nil {
 			t.Errorf("%+v: %v", w, err)
@@ -105,14 +105,14 @@ func TestWatchValidate(t *testing.T) {
 		"nodeExempt":  {NodeExempt: []string{"bad host!"}},
 	}
 	for field, w := range bad {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch = w
 		err := c.Validate(false)
 		if err == nil || !strings.Contains(err.Error(), "bypass.watch."+field) {
 			t.Errorf("%s: %+v: ошибка %v", field, w, err)
 		}
 	}
-	c := Default()
+	c := testDefault()
 	c.Bypass.Watch.NodeExempt = []string{""}
 	if c.Validate(false) == nil {
 		t.Error("пустой узел в nodeExempt принят")
@@ -135,14 +135,14 @@ func TestWatchValidate(t *testing.T) {
 func TestWatchOnesieCut(t *testing.T) {
 	for _, w := range []Watch{{OnesieCut: WatchOff}, {OnesieCut: WatchObserve, OnesieCutMs: 500},
 		{OnesieCut: WatchOn, OnesieCutMs: 6000, OnesieCutAll: true}, {OnesieCutMs: 2000}} {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch = w
 		if err := c.Validate(false); err != nil {
 			t.Errorf("%+v: %v", w, err)
 		}
 	}
 	for _, ms := range []int{-1, 1, 499, 6001, 100000} {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch.OnesieCutMs = ms
 		if err := c.Validate(false); err == nil || !strings.Contains(err.Error(), "bypass.watch.onesieCutMs") {
 			t.Errorf("onesieCutMs=%d: %v", ms, err)
@@ -160,7 +160,7 @@ func TestWatchOnesieCut(t *testing.T) {
 		t.Fatalf("roundtrip: %+v %v", p.Bypass.Watch, err)
 	}
 	// По одному полю: срок без режима оставляет режим умолчаний.
-	def := Default()
+	def := testDefault()
 	def.Bypass.Watch = Watch{OnesieCut: WatchObserve, OnesieCutMs: 1500}
 	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{OnesieCutMs: ptr(3000), OnesieCutAll: ptr(true)}}})
 	if w := c.Bypass.Watch; w.OnesieCut != WatchObserve || w.OnesieCutMs != 3000 || !w.OnesieCutAll {
@@ -183,8 +183,8 @@ func TestWatchOnesieCut(t *testing.T) {
 
 // Смена одних режимов сторожа не сбрасывает соединения.
 func TestWatchChangesNoReset(t *testing.T) {
-	a := Default()
-	b, _ := Merge(Default(), Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{
+	a := testDefault()
+	b, _ := Merge(testDefault(), Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{
 		Episodes: ptr(WatchOn), HeadersKill: ptr(WatchOn), LateStall: ptr(WatchObserve), Quarantine: ptr(WatchOn),
 		Chronic: ptr(WatchOn), Sweep: ptr(WatchOn), NodeExempt: &[]string{"176.59.62.209"}, DeathDemotes: ptr(true),
 		OnesieCut: ptr(WatchOn), OnesieCutMs: ptr(2500), OnesieCutAll: ptr(true), PathProbe: ptr(WatchOff),
@@ -200,7 +200,7 @@ func TestWatchChangesNoReset(t *testing.T) {
 
 // Engine.Watch отдаёт копию: правка результата не меняет снимок.
 func TestEngineWatchCopy(t *testing.T) {
-	c := Default()
+	c := testDefault()
 	c.Bypass.Watch = Watch{Quarantine: WatchObserve, NodeExempt: []string{"10.0.0.1"}}
 	e := engine(t, c)
 	w := e.Watch()
@@ -211,7 +211,7 @@ func TestEngineWatchCopy(t *testing.T) {
 	if e.Watch().NodeExempt[0] != "10.0.0.1" {
 		t.Fatal("Engine.Watch отдаёт общий срез")
 	}
-	if got := engine(t, Default()).Watch(); got.Episodes != "" || got.NodeExempt != nil {
+	if got := engine(t, testDefault()).Watch(); got.Episodes != "" || got.NodeExempt != nil {
 		t.Fatalf("умолчания: %+v", got)
 	}
 }
@@ -233,14 +233,14 @@ func TestWatchOverrideJSON(t *testing.T) {
 // отклоняются; правка накладывается по одному полю и переживает JSON.
 func TestWatchPathProbe(t *testing.T) {
 	for _, m := range []string{"", WatchOff, WatchObserve} {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch.PathProbe = m
 		if err := c.Validate(false); err != nil {
 			t.Errorf("%q: %v", m, err)
 		}
 	}
 	for _, m := range []string{WatchOn, "yes", "OBSERVE"} {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch.PathProbe = m
 		if err := c.Validate(false); err == nil || !strings.Contains(err.Error(), "bypass.watch.pathProbe") {
 			t.Errorf("%q: %v", m, err)
@@ -260,7 +260,7 @@ func TestWatchPathProbe(t *testing.T) {
 		t.Fatalf("roundtrip: %+v %v", p.Bypass.Watch, err)
 	}
 	// По одному полю: правка других режимов не трогает pathProbe умолчаний.
-	def := Default()
+	def := testDefault()
 	def.Bypass.Watch = Watch{PathProbe: WatchOff}
 	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{Episodes: ptr(WatchOn)}}})
 	if w := c.Bypass.Watch; w.PathProbe != WatchOff || w.Episodes != WatchOn {
@@ -283,14 +283,14 @@ func TestWatchPathProbe(t *testing.T) {
 // отклоняются; правка накладывается по одному полю и переживает JSON.
 func TestWatchOnesieSpare(t *testing.T) {
 	for _, m := range []string{"", WatchOff, WatchOn} {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch.OnesieSpare = m
 		if err := c.Validate(false); err != nil {
 			t.Errorf("%q: %v", m, err)
 		}
 	}
 	for _, m := range []string{WatchObserve, "yes", "ON", " "} {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch.OnesieSpare = m
 		if err := c.Validate(false); err == nil || !strings.Contains(err.Error(), "bypass.watch.onesieSpare") {
 			t.Errorf("%q: %v", m, err)
@@ -313,7 +313,7 @@ func TestWatchOnesieSpare(t *testing.T) {
 		t.Fatalf("roundtrip: %+v %v", p.Bypass.Watch, err)
 	}
 	// По одному полю: правка других режимов не трогает onesieSpare, и наоборот.
-	def := Default()
+	def := testDefault()
 	def.Bypass.Watch = Watch{OnesieSpare: WatchOn, OnesieCut: WatchObserve}
 	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{HeadersKill: ptr(WatchOn)}}})
 	if w := c.Bypass.Watch; w.OnesieSpare != WatchOn || w.HeadersKill != WatchOn || w.OnesieCut != WatchObserve {
@@ -336,14 +336,14 @@ func TestWatchOnesieSpare(t *testing.T) {
 // прочее отклоняется; правка накладывается по одному полю и переживает JSON.
 func TestWatchLiveQuarantine(t *testing.T) {
 	for _, m := range []string{"", WatchOff, WatchObserve, WatchOn} {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch.LiveQuarantine = m
 		if err := c.Validate(false); err != nil {
 			t.Errorf("%q: %v", m, err)
 		}
 	}
 	for _, m := range []string{"yes", "ON", " ", "shadow"} {
-		c := Default()
+		c := testDefault()
 		c.Bypass.Watch.LiveQuarantine = m
 		if err := c.Validate(false); err == nil || !strings.Contains(err.Error(), "bypass.watch.liveQuarantine") {
 			t.Errorf("%q: %v", m, err)
@@ -365,7 +365,7 @@ func TestWatchLiveQuarantine(t *testing.T) {
 	if p, err := Parse(c.JSON(), false); err != nil || p.Bypass.Watch.LiveQuarantine != WatchOn {
 		t.Fatalf("roundtrip: %+v %v", p.Bypass.Watch, err)
 	}
-	def := Default()
+	def := testDefault()
 	def.Bypass.Watch = Watch{LiveQuarantine: WatchOn, Quarantine: WatchObserve}
 	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{Episodes: ptr(WatchOn)}}})
 	if w := c.Bypass.Watch; w.LiveQuarantine != WatchOn || w.Episodes != WatchOn || w.Quarantine != WatchObserve {
@@ -400,10 +400,10 @@ func TestWatchLiveQuarSuspect(t *testing.T) {
 	if p, err := Parse(c.JSON(), false); err != nil || !p.Bypass.Watch.LiveQuarSuspect {
 		t.Fatalf("roundtrip: %+v %v", p.Bypass.Watch, err)
 	}
-	if strings.Contains(string(Default().JSON()), "liveQuarSuspect") {
+	if strings.Contains(string(testDefault().JSON()), "liveQuarSuspect") {
 		t.Fatal("false попал в JSON")
 	}
-	def := Default()
+	def := testDefault()
 	def.Bypass.Watch = Watch{LiveQuarantine: WatchOn, LiveQuarSuspect: true}
 	c, _ = Merge(def, Overrides{Bypass: &BypassOverride{Watch: &WatchOverride{LiveQuarantine: ptr(WatchObserve)}}})
 	if w := c.Bypass.Watch; !w.LiveQuarSuspect || w.LiveQuarantine != WatchObserve {
@@ -421,7 +421,7 @@ func TestWatchLiveQuarSuspect(t *testing.T) {
 	if w.LiveQuarSuspect == nil || !*w.LiveQuarSuspect || w.LiveQuarantine == nil || *w.LiveQuarantine != WatchOn || w.Quarantine != nil {
 		t.Fatalf("override %+v", w)
 	}
-	c, _ = Merge(Default(), o)
+	c, _ = Merge(testDefault(), o)
 	if c.Bypass.Watch.LiveQuarantine != WatchOn || !c.Bypass.Watch.LiveQuarSuspect {
 		t.Fatalf("merge %+v", c.Bypass.Watch)
 	}

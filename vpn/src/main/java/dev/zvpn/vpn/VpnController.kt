@@ -40,7 +40,7 @@ data class Traffic(val stats: CoreStats, val downPerSec: Long, val upPerSec: Lon
 
 /**
  * Связь UI с VPN-сервисом внутри одного процесса.
- * UI читает [status], [traffic], [mode] и [wireGuard], а управляет через методы ниже.
+ * UI читает [status], [traffic], [mode], [services] и [wireGuard], а управляет через методы ниже.
  * Методы работы с серверами пишут файлы — звать их не из главного потока.
  */
 object VpnController {
@@ -60,6 +60,11 @@ object VpnController {
 
     /** Есть ли физическая сеть под VPN (пока VPN работает). */
     val online: StateFlow<Boolean> = _online.asStateFlow()
+
+    private val _services = MutableStateFlow(ServiceSettings())
+
+    /** Настройки сервисов (экран «Сервисы»); меняются и при работающем VPN. */
+    val services: StateFlow<ServiceSettings> = _services.asStateFlow()
 
     private val _wireGuard = MutableStateFlow(WgState())
 
@@ -85,6 +90,11 @@ object VpnController {
             val saved = p.getString(KEY_MODE, null)?.let { runCatching { VpnMode.valueOf(it) }.getOrNull() }
             // Без сервера режимы WireGuard и Авто невозможны — тогда «Обход».
             _mode.value = saved?.takeIf { !it.needsServer || s.state.active != null } ?: VpnMode.DIRECT
+            _services.value = ServiceSettings(
+                youtube = p.getBoolean(KEY_SVC_YOUTUBE, true),
+                instagram = p.getBoolean(KEY_SVC_INSTAGRAM, true),
+                learnAuto = p.getBoolean(KEY_LEARN_AUTO, false),
+            )
             prefs = p
             store = s
         }
@@ -101,6 +111,25 @@ object VpnController {
         Journal.i("режим → $mode")
         CoreSession.reconfigure()
     }
+
+    /** Сохраняет настройки сервисов; при работающем VPN ядро применяет их на ходу. */
+    fun setServices(settings: ServiceSettings) {
+        if (_services.value == settings) return
+        _services.value = settings
+        prefs?.edit {
+            putBoolean(KEY_SVC_YOUTUBE, settings.youtube)
+            putBoolean(KEY_SVC_INSTAGRAM, settings.instagram)
+            putBoolean(KEY_LEARN_AUTO, settings.learnAuto)
+        }
+        Journal.i("сервисы → $settings")
+        CoreSession.reconfigure()
+    }
+
+    fun setYouTube(on: Boolean) = setServices(_services.value.copy(youtube = on))
+
+    fun setInstagram(on: Boolean) = setServices(_services.value.copy(instagram = on))
+
+    fun setLearnAuto(on: Boolean) = setServices(_services.value.copy(learnAuto = on))
 
     /**
      * Проверяет и сохраняет конфиг. При ошибке — [WgInvalidConfigException] с замечаниями.
@@ -153,14 +182,14 @@ object VpnController {
     }
 
     /**
-     * Передаёт ядру активный конфиг и режим. Зовётся из очереди [CoreSession]
+     * Передаёт ядру активный конфиг, режим и настройки сервисов. Зовётся из очереди [CoreSession]
      * (перед запуском и при изменениях). Возвращает текст ошибки или null.
      */
     internal fun applyToCore(): String? {
         val active = store?.activeConfig()
         val mode = _mode.value.takeIf { !it.needsServer || active != null } ?: VpnMode.DIRECT
         val wgErr = NativeCore.setWireGuard(active?.second, active?.first?.name.orEmpty())
-        val overrides = (debugOverrides?.let { JSONObject(it.toString()) } ?: JSONObject()).put("mode", mode.core)
+        val overrides = ServiceSettings.coreOverrides(_services.value, debugOverrides, mode)
         val cfgErr = NativeCore.configure(overrides.toString(), wireGuardAvailable = active != null)
         return wgErr ?: cfgErr
     }
@@ -214,4 +243,7 @@ object VpnController {
     }
 
     private const val KEY_MODE = "mode"
+    private const val KEY_SVC_YOUTUBE = "svc_youtube"
+    private const val KEY_SVC_INSTAGRAM = "svc_instagram"
+    private const val KEY_LEARN_AUTO = "learn_auto"
 }
