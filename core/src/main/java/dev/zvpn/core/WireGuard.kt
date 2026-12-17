@@ -71,6 +71,8 @@ data class WgStatus(
     val staleAfterSec: Long = 0,
     /** Без рукопожатия дольше после подъёма — «не отвечает» (0 — ядро не прислало). */
     val connectTimeoutSec: Long = 0,
+    /** Путь через сервер передаёт данные (проба ядра; старое ядро — всегда true). */
+    val responding: Boolean = true,
 ) {
     companion object {
         fun parse(json: String): WgStatus? {
@@ -87,6 +89,7 @@ data class WgStatus(
                 error = o.optString("error"),
                 staleAfterSec = o.optLong("staleAfterSec"),
                 connectTimeoutSec = o.optLong("connectTimeoutSec"),
+                responding = o.optBoolean("responding", true),
             )
         }
     }

@@ -77,6 +77,16 @@ func (t *Tunnel) autoFB(pol *policy.Engine) bool {
 // YouTube: googlevideo, кэш-узлы провайдера), где у плеера есть запасные.
 func multiNodeGroup(group string) bool { return group == "video" }
 
+// probeHost — годится ли соединение в пробу обхода группы после срока. Для
+// видео — только узел раздачи (rr…---sn-…): он доберёт порог подтверждения
+// (confirmVideo). Redirector и прочие *.googlevideo.com — нет: их ответ мал (≈9 КБ,
+// замер 2026-12-17) — проба висела бы без итога, а напрямую redirector отдаёт
+// плееру кэш-узлы провайдера, которые через сервер (пока проба идёт) не
+// отдают ничего.
+func probeHost(group, host string) bool {
+	return !multiNodeGroup(group) || isVideoNode(host)
+}
+
 // placeOf — «место» узла для памяти неудач: подсеть /24 (IPv6 — /48).
 func placeOf(dst netip.AddrPort) string {
 	bits := 24
@@ -97,8 +107,12 @@ func nodeKeyOf(net string, dst netip.AddrPort) fbNodeKey {
 
 // fbConn — состояние перехода одного TCP-соединения.
 type fbConn struct {
-	probe    bool     // это соединение — проба обхода после срока
-	probeKey fbKey    // для какой группы
+	probe    bool      // это соединение — проба обхода после срока
+	probeKey fbKey     // для какой группы
+	probeAt  time.Time // метка пробы (FallbackMemory.ProbeEnd)
+	// late — итоги обхода, подводимые в фоне после перехода этого соединения
+	// на сервер (runBypass, rerouteToBypass): проба отпускается после них.
+	late     sync.WaitGroup
 	reason   string   // соединение уже переведено на сервер (почему); "" — нет
 	rerouted net.Conn // прямое соединение, открытое rerouteToBypass
 	via      string   // почему через сервер по памяти (группа или узел)
@@ -128,10 +142,15 @@ func (t *Tunnel) markViaServer(pol *policy.Engine, in *policy.Input, label polic
 	if fc.probe && fc.probeKey == k {
 		return // проба — обходом
 	}
-	via, probe := t.fb.Route(k)
+	via, at := t.fb.RouteFor(k, probeHost(label.Group, in.SNI))
 	in.ViaServer, fc.via = via, via
-	if probe {
-		fc.probe, fc.probeKey = true, k
+	if via != "" {
+		// Группа идёт через сервер — и связанные с ней (Together); связь,
+		// запомненная, пока сервер не отвечал, применяется здесь (Link — один раз).
+		t.linkService(pol, k)
+	}
+	if !at.IsZero() {
+		fc.probe, fc.probeKey, fc.probeAt = true, k, at
 		logx.Infof("%s [%s]: срок перехода истёк → соединение к %s пробует обход (запасной путь — сервер)", fbBackTag, k, dst)
 	}
 }
@@ -177,12 +196,18 @@ func (t *Tunnel) fbFail(pol *policy.Engine, key bypass.Key, dst netip.AddrPort, 
 	if !ev.Activated {
 		return
 	}
+	if !t.autoFB(pol) {
+		// Запомнено: заработает сервер — группа пойдёт через него без новой
+		// серии неудач, а связанные группы и сброс их прямых соединений
+		// догонит markViaServer (linkService при первом соединении через
+		// сервер). Сейчас переводить и рвать нечего.
+		logx.Infof("%s группа [%s]: обход не работает (%s) — запомнено на %s, но сервер не отвечает: остаёмся на обходе", fbTag, k, ev.Reason, ev.TTL)
+		return
+	}
 	t.cfg.Stats.AutoFallbackOn.Add(1)
 	logx.Infof("%s группа [%s]: обход не работает (%s) → все соединения группы через сервер на %s, затем проба обхода", fbTag, k, ev.Reason, ev.TTL)
-	if t.autoFB(pol) { // без сервера переводить и рвать нечего
-		t.linkService(pol, k)
-		t.ClearUDPVerdicts() // QUIC группы — тоже через сервер, без 30 с старых отказов
-	}
+	t.linkService(pol, k)
+	t.ClearUDPVerdicts() // QUIC группы — тоже через сервер, без 30 с старых отказов
 }
 
 // linkService — сервис целиком через сервер вслед за группой k: адреса видео
@@ -192,8 +217,17 @@ func (t *Tunnel) fbFail(pol *policy.Engine, key bypass.Key, dst netip.AddrPort, 
 // 128 МБ). Открытые прямые соединения остальных групп рвутся, чтобы
 // приложение переподключилось (и переспросило адреса) уже через сервер.
 func (t *Tunnel) linkService(pol *policy.Engine, k fbKey) {
-	var others []string
-	var keys []fbKey
+	others, keys := togetherOf(pol, k)
+	if len(keys) == 0 || !t.fb.Link(k, keys) {
+		return // связей нет или уже были (повторный переход после пробы) — рвать нечего
+	}
+	n := t.ResetDirectGroups(k.Service, others, "AUTO: группы через сервер вместе")
+	logx.Infof("%s сервис [%s @%s]: вместе с группой %s через сервер и группы %v (адреса видео — под сервер); оборвано их прямых соединений %d",
+		fbTag, k.Service, k.Net, k.Group, others, n)
+}
+
+// togetherOf — группы, идущие через сервер вместе с k (policy.Group.Together).
+func togetherOf(pol *policy.Engine, k fbKey) (others []string, keys []fbKey) {
 	for _, s := range pol.Config().Services {
 		if s.ID != k.Service || s.Route != policy.RouteBypass {
 			continue
@@ -209,12 +243,7 @@ func (t *Tunnel) linkService(pol *policy.Engine, k fbKey) {
 			}
 		}
 	}
-	if len(keys) == 0 || !t.fb.Link(k, keys) {
-		return // связей нет или уже были (повторный переход после пробы) — рвать нечего
-	}
-	n := t.ResetDirectGroups(k.Service, others, "AUTO: группы через сервер вместе")
-	logx.Infof("%s сервис [%s @%s]: вместе с группой %s через сервер и группы %v (адреса видео — под сервер); оборвано их прямых соединений %d",
-		fbTag, k.Service, k.Net, k.Group, others, n)
+	return others, keys
 }
 
 // fbWeak — исход обхода без признаков DPI: проваливает идущую пробу.
@@ -224,11 +253,13 @@ func (t *Tunnel) fbWeak(pol *policy.Engine, key bypass.Key, kind string) {
 	}
 	k := fbKey{Net: key.Net, Service: key.Service, Group: key.Group}
 	if ev := t.fb.Weak(k, kind); ev.Activated {
+		if !t.autoFB(pol) {
+			logx.Infof("%s группа [%s]: %s — запомнено на %s, но сервер не отвечает: остаёмся на обходе", fbTag, k, ev.Reason, ev.TTL)
+			return
+		}
 		t.cfg.Stats.AutoFallbackOn.Add(1)
 		logx.Infof("%s группа [%s]: %s → через сервер ещё %s", fbTag, k, ev.Reason, ev.TTL)
-		if t.autoFB(pol) {
-			t.ClearUDPVerdicts()
-		}
+		t.ClearUDPVerdicts()
 	}
 }
 
@@ -283,6 +314,16 @@ func (t *Tunnel) noteRecovery(key fbKey, dst netip.AddrPort, d time.Duration, fr
 // healthyOutbound — у устройства WireGuard свежее рукопожатие (сервер жив).
 type healthyOutbound interface{ Healthy() bool }
 
+// heardOutbound — от сервера недавно приходили данные (wg.Device).
+type heardOutbound interface {
+	ServerHeard(within time.Duration) bool
+}
+
+// serverHeardWindow — окно «путь через сервер работает»: таймаут дозвона через
+// сервер (fbDialTimeout) и запас — данные должны были прийти во время
+// неудачного дозвона или перед самым его началом.
+const serverHeardWindow = fbDialTimeout + 3*time.Second
+
 // v6Outbound — есть ли у туннеля IPv6.
 type v6Outbound interface{ HasIPv6() bool }
 
@@ -300,10 +341,10 @@ func (t *Tunnel) serverCanReach(a netip.Addr) bool {
 // сервер переезжает (Rebind, новое рукопожатие).
 const netChangeQuiet = 10 * time.Second
 
-// serverAddrFailed — неудача через сервер говорит о самом адресе, а не о
-// сервере: туннель жив (свежее рукопожатие), сеть та же и не менялась только
-// что, ошибка — не «сервер не поднят» и не остановка.
-func (t *Tunnel) serverAddrFailed(serverErr error, nk string) bool {
+// serverPathAlive — неудача через сервер может быть виной адреса: сервер
+// отвечает (wg.Device следит за живостью пути пробами), сеть та же и не
+// менялась только что, ошибка — не «сервер не поднят» и не остановка.
+func (t *Tunnel) serverPathAlive(serverErr error, nk string) bool {
 	if t.ctx.Err() != nil || t.netKey() != nk || errors.Is(serverErr, errWGNotReady) || errors.Is(serverErr, context.Canceled) {
 		return false
 	}
@@ -311,20 +352,56 @@ func (t *Tunnel) serverAddrFailed(serverErr error, nk string) bool {
 		return false
 	}
 	wg := t.wgOut()
+	if wg == nil {
+		return false
+	}
 	h, ok := wg.(healthyOutbound)
-	return wg != nil && (!ok || h.Healthy())
+	return !ok || h.Healthy()
 }
 
-// markServerDead — место (подсеть) через сервер не обслуживается.
+// serverAddrFailed — неудача через сервер — вина адреса: путь жив
+// (serverPathAlive) и от сервера только что приходили данные — значит, не
+// дошло только до этого адреса.
+func (t *Tunnel) serverAddrFailed(serverErr error, nk string) bool {
+	if !t.serverPathAlive(serverErr, nk) {
+		return false
+	}
+	h, ok := t.wgOut().(heardOutbound)
+	return !ok || h.ServerHeard(serverHeardWindow)
+}
+
+// retryViaServerDNS — дозвон через сервер к адресу не удался: если путь жив,
+// то же имя по адресу из DNS сервера (адрес от DNS провайдера — часто его
+// встроенный кэш-узел, недоступный из-за рубежа). Запрос к DNS сервера
+// заодно проверяет путь: место (подсеть) винится уже после него — только
+// если от сервера только что пришли данные; на тихом туннеле одна неудачная
+// попытка иначе не дала бы ни переадресации, ни отметки.
+func (t *Tunnel) retryViaServerDNS(label policy.Label, app string, dst netip.AddrPort, serverErr error, nk string) (net.Conn, error) {
+	if !t.serverPathAlive(serverErr, nk) {
+		return nil, serverErr
+	}
+	c, _, err := t.redirectViaServer(label, app, dst)
+	if t.serverAddrFailed(nil, nk) {
+		t.markServerDead(dst, "через сервер не подключается")
+	}
+	return c, err
+}
+
+// markServerDead — место (подсеть) через сервер не обслуживается
+// (FallbackMemory.ServerDead: со второй неудачи подряд).
 func (t *Tunnel) markServerDead(dst netip.AddrPort, why string) {
 	if !t.serverCanReach(dst.Addr()) {
 		return // IPv6 без IPv6 в туннеле — адрес не виноват
 	}
 	p := fbNodeKey{Net: t.netKey(), IP: placeOf(dst)}
-	if t.fb.ServerDead(p) {
+	switch {
+	case t.fb.ServerDead(p):
 		t.cfg.Stats.AutoServerDeadPlaces.Add(1)
 		logx.Infof("%s узел %s: %s → подсеть %s через сервер не обслуживается %s (адрес от DNS провайдера — его встроенный кэш-узел): дальше переадресация по DNS сервера или отказ",
 			fbTag, dst, why, p.IP, fbServerDeadTTL)
+	case !t.fb.IsServerDead(p):
+		logx.Every("srv-first "+p.IP, 30*time.Second, logx.Info, "%s узел %s: %s — первая неудача места %s через сервер (отметка — со второй за %s)",
+			fbTag, dst, why, p.IP, fbServerDeadWindow)
 	}
 }
 
@@ -340,13 +417,12 @@ func (t *Tunnel) dialMemoryServer(label policy.Label, app string, dst netip.Addr
 	c, err := wg.DialTCP(ctx, dst)
 	cancel()
 	if err == nil {
+		if !multiNodeGroup(label.Group) { // у видео неудачу видит сторож данных, не подключение
+			t.fb.ServerReached(fbNodeKey{Net: nk, IP: placeOf(dst)})
+		}
 		return c, nil
 	}
-	if !t.serverAddrFailed(err, nk) {
-		return nil, err
-	}
-	t.markServerDead(dst, "через сервер не подключается")
-	c, _, rerr := t.redirectViaServer(label, app, dst)
+	c, rerr := t.retryViaServerDNS(label, app, dst, err, nk)
 	if rerr != nil {
 		return nil, err
 	}
@@ -499,11 +575,7 @@ func (t *Tunnel) raceConnect(pol *policy.Engine, dst netip.AddrPort, label polic
 		// кэш-узел) через сервер и не отвечал.
 		if res.DirectErr != nil && isBlock(res.DirectErr) && t.netKey() == nk {
 			t.fbFail(pol, key, dst, "подключение: "+stats.Classify(res.DirectErr))
-			if !t.serverAddrFailed(res.ServerErr, nk) {
-				return nil, false, err // сервер сам недоступен — адрес не виноват
-			}
-			t.markServerDead(dst, "через сервер не подключается")
-			if c, _, rerr := t.redirectViaServer(label, app, dst); rerr == nil {
+			if c, rerr := t.retryViaServerDNS(label, app, dst, res.ServerErr, nk); rerr == nil {
 				fc.reason = fmt.Sprintf("напрямую %s, адрес DNS провайдера недоступен и через сервер — другой адрес имени по DNS сервера", stats.Classify(res.DirectErr))
 				t.cfg.Stats.AutoFallbackConns.Add(1)
 				return c, true, nil
@@ -517,6 +589,9 @@ func (t *Tunnel) raceConnect(pol *policy.Engine, dst netip.AddrPort, label polic
 			t.cfg.Stats.AutoHedgeWasted.Add(1) // сервер стартовал, но прямой успел — медленная сеть
 		}
 		return res.Conn, false, nil
+	}
+	if !multiNodeGroup(label.Group) { // у видео неудачу видит сторож данных, не подключение
+		t.fb.ServerReached(fbNodeKey{Net: nk, IP: placeOf(dst)})
 	}
 	st := t.cfg.Stats
 	fromSyn := time.Since(syn)
@@ -637,7 +712,9 @@ func (t *Tunnel) rerouteToBypass(pol *policy.Engine, dec policy.Decision, out, w
 		fc.reason = fmt.Sprintf("по SNI — обход, но напрямую %s за %d мс", stats.Classify(o.err), o.at.Milliseconds())
 	case <-timer.C:
 		fc.reason = fmt.Sprintf("по SNI — обход, но напрямую нет ответа за %d мс", hedge.Milliseconds())
-		go func() { // итог прямого пути — для памяти неудач
+		fc.late.Add(1) // итог придёт после перехода (проба соединения ждёт его)
+		go func() {    // итог прямого пути — для памяти неудач
+			defer fc.late.Done()
 			defer logx.Recover("AUTO: переход на сервер")
 			defer dcancel()
 			o := <-ch

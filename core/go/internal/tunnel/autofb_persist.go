@@ -182,12 +182,19 @@ func (a *FallbackMemory) Recheck(net string) int {
 			n++
 		}
 	}
+	changed := n > 0
 	for p := range a.srvDead {
 		if p.Net == net {
 			delete(a.srvDead, p) // кэш-узлы могли «ожить» — проверим заново
+			changed = true
 		}
 	}
-	if n > 0 {
+	for p := range a.srvFirst {
+		if p.Net == net {
+			delete(a.srvFirst, p) // засечка до смены сети — не пара неудаче после
+		}
+	}
+	if changed {
 		a.dirty()
 	}
 	return n

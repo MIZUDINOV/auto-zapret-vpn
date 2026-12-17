@@ -54,6 +54,9 @@ class WgConnectionTest {
         assertEquals(WgConnKind.NO_RESPONSE, kind(running, VpnMode.WIREGUARD, long.copy(handshakeAgeSec = 361)))
         // Первое рукопожатие: 20 с — ещё «подключается» при таймауте 30 с.
         assertEquals(WgConnKind.CONNECTING, kind(running, VpnMode.WIREGUARD, long.copy(handshakeAgeSec = -1, upSec = 20)))
+        // Рукопожатие свежее, но проба ядра без ответа — «не отвечает» сразу.
+        assertEquals(WgConnKind.NO_RESPONSE, kind(running, VpnMode.WIREGUARD, long.copy(handshakeAgeSec = 10, responding = false)))
+        assertEquals(WgConnKind.CONNECTED, kind(running, VpnMode.WIREGUARD, long.copy(handshakeAgeSec = 10)))
     }
 
     @Test

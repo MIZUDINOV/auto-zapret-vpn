@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,6 +36,12 @@ func keypair(t *testing.T) (priv, pub []byte) {
 // server — «сервер WireGuard» на 127.0.0.1 со своим стеком: HTTP на :80 и
 // UDP-эхо на :7 по адресу 10.9.0.1 внутри туннеля.
 func server(t *testing.T, clientPub []byte) (pub []byte, port int) {
+	pub, port, _ = serverNet(t, clientPub)
+	return pub, port
+}
+
+// serverNet — server и его стек внутри туннеля (для своих служб теста).
+func serverNet(t *testing.T, clientPub []byte) (pub []byte, port int, tnet *netstack.Net) {
 	t.Helper()
 	priv, pub := keypair(t)
 	tun, tnet, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.9.0.1")}, nil, 1420)
@@ -94,7 +101,129 @@ func server(t *testing.T, clientPub []byte) (pub []byte, port int) {
 			pc.WriteTo(buf[:n], from)
 		}
 	}()
-	return pub, port
+	return pub, port, tnet
+}
+
+// udpService — UDP-служба на 10.9.0.1:port внутри туннеля: отвечает эхом,
+// пока answer истинно (nil — никогда), иначе молча принимает.
+func udpService(t *testing.T, tnet *netstack.Net, port int, answer *atomic.Bool) {
+	t.Helper()
+	pc, err := tnet.ListenUDP(&net.UDPAddr{Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if answer != nil && answer.Load() {
+				if port == 53 && n > 2 {
+					buf[2] |= 0x80 // ответ DNS (QR), как у настоящего резолвера
+				}
+				pc.WriteTo(buf[:n], from)
+			}
+		}
+	}()
+}
+
+// livenessDevice — клиент к тестовому серверу с DNS 10.9.0.1 (ответчик —
+// dnsOn) и молчащим портом 9.
+func livenessDevice(t *testing.T, dnsOn *atomic.Bool) *Device {
+	t.Helper()
+	cPriv, cPub := keypair(t)
+	sPub, port, tnet := serverNet(t, cPub)
+	udpService(t, tnet, 53, dnsOn)
+	udpService(t, tnet, 9, nil) // discard: принимает, не отвечает
+	text := fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = 10.9.0.2/32\nDNS = 10.9.0.1\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\nEndpoint = localhost:%d\n",
+		base64.StdEncoding.EncodeToString(cPriv), base64.StdEncoding.EncodeToString(sPub), port)
+	cfg, issues := Parse(text)
+	if cfg == nil {
+		t.Fatalf("parse: %v", issues)
+	}
+	local := func(_ context.Context, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	d, err := Start(cfg, "тест", func(int) bool { return true }, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	return d
+}
+
+func waitFor(t *testing.T, what string, limit time.Duration, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: не дождались за %s", what, limit)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// Живость пути: проба при старте — «отвечает»; пакеты уходят без ответа →
+// проба → без ответа probeTimeout — «не отвечает»; сервер ожил — повтор пробы
+// возвращает «отвечает». Простой туннель после ответа пробы не шлёт новых проб.
+func TestDeviceLiveness(t *testing.T) {
+	if testing.Short() {
+		t.Skip("секунды ожидания проб")
+	}
+	var dnsOn atomic.Bool
+	dnsOn.Store(true)
+	d := livenessDevice(t, &dnsOn)
+	waitFor(t, "ответ на пробу при старте", 3*time.Second, func() bool { return d.live.proven.Load() && d.live.epStart.Load() == 0 })
+	if !d.Healthy() {
+		t.Fatal("probe answered → healthy")
+	}
+	// Простой туннель: ответ пробы не порождает новых проб (ICMP на закрытый порт).
+	n := d.live.probes.Load()
+	time.Sleep(probeQuiet + 2*watchTick + time.Second)
+	if d.live.epStart.Load() != 0 || d.live.probes.Load() != n {
+		t.Fatalf("idle tunnel keeps probing: probes %d → %d", n, d.live.probes.Load())
+	}
+
+	// Сервер замолчал: приложение шлёт — ответа нет.
+	dnsOn.Store(false)
+	u, err := d.DialUDP(context.Background(), netip.MustParseAddrPort("10.9.0.1:9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	u.Write([]byte("в пустоту"))
+	t0 := time.Now()
+	waitFor(t, "«не отвечает»", probeQuiet+probeTimeout+2*watchTick+time.Second, func() bool { return !d.Healthy() })
+	if el := time.Since(t0); el < probeQuiet+probeTimeout-watchTick {
+		t.Fatalf("«не отвечает» раньше пробы и её срока: %s", el)
+	}
+
+	// Сервер ожил: повтор пробы (первые — через секунду) получает ответ.
+	dnsOn.Store(true)
+	waitFor(t, "«снова отвечает»", kickEvery+2*watchTick+time.Second, d.Healthy)
+}
+
+// DNS из конфига молчит с самого начала, а сервер жив: проба не мерило
+// (ни разу не ответила) — живость по рукопожатию, без ложного «не отвечает».
+func TestDeviceLivenessSilentDNS(t *testing.T) {
+	if testing.Short() {
+		t.Skip("секунды ожидания проб")
+	}
+	var dnsOn atomic.Bool
+	d := livenessDevice(t, &dnsOn)
+	u, err := d.DialUDP(context.Background(), netip.MustParseAddrPort("10.9.0.1:9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	u.Write([]byte("в пустоту"))
+	time.Sleep(probeQuiet + probeTimeout + 2*watchTick + time.Second)
+	if d.live.proven.Load() || !d.Healthy() {
+		t.Fatalf("silent config DNS, live server: proven=%v healthy=%v", d.live.proven.Load(), d.Healthy())
+	}
 }
 
 func TestDeviceEndToEnd(t *testing.T) {
@@ -138,6 +267,9 @@ func TestDeviceEndToEnd(t *testing.T) {
 	if !d.Healthy() {
 		t.Fatal("fresh handshake → healthy")
 	}
+	if d.ServerHeard(time.Minute) {
+		t.Fatal("handshake only, no data from the server yet → not heard")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -169,6 +301,9 @@ func TestDeviceEndToEnd(t *testing.T) {
 	st := d.Status()
 	if st.HandshakeAgeSec < 0 || st.HandshakeAgeSec > 10 || st.Rx == 0 || st.Tx == 0 {
 		t.Fatalf("status after traffic: %+v", st)
+	}
+	if !d.ServerHeard(5 * time.Second) {
+		t.Fatal("data came from the server just now → heard")
 	}
 
 	// Смена сети: тот же адрес — только пересоздание сокетов, туннель жив.
@@ -241,5 +376,17 @@ func TestKickTarget(t *testing.T) {
 		if got := kickTarget(mk(tc.dns, tc.allowed)).String(); got != tc.want {
 			t.Errorf("kickTarget(dns=%q, allowed=%q) = %s, want %s", tc.dns, tc.allowed, got, tc.want)
 		}
+	}
+	// Туннель только IPv4, DNS IPv6 первым (так выгружает Amnezia): проба —
+	// на IPv4-DNS, иначе её некуда было бы отправить.
+	c := mk("2606:4700:4700::1111", "0.0.0.0/0,::/0")
+	c.DNS = append(c.DNS, netip.MustParseAddr("1.0.0.1"))
+	c.Addresses = []netip.Prefix{netip.MustParsePrefix("10.30.0.5/32")}
+	if got := kickTarget(c).String(); got != "1.0.0.1:53" {
+		t.Errorf("IPv4-only tunnel, IPv6 DNS first: %s", got)
+	}
+	c.DNS = c.DNS[:1] // только IPv6-DNS — запасной 1.1.1.1
+	if got := kickTarget(c).String(); got != "1.1.1.1:53" {
+		t.Errorf("IPv4-only tunnel, only IPv6 DNS: %s", got)
 	}
 }

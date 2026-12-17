@@ -1168,44 +1168,79 @@ func TestNextConn(t *testing.T) {
 	}
 }
 
-// Кластер кэш-узлов (одна /24): когда двое соседей в карантине, третьему
-// хватает одной жёсткой смерти; узлу из другой подсети — по-прежнему двух.
+// Кластер кэш-узлов (одна /24): когда двое соседей в карантине, а сеть после
+// их смерти отдавала данные (плеер ушёл на живые узлы), третьему хватает одной
+// жёсткой смерти; узлу из другой подсети — по-прежнему двух. Пока сеть после
+// смертей ничего не отдала (общий обрыв), правило не действует.
 func TestClusterSickQuarantinesNeighbourFast(t *testing.T) {
-	s, clk := newStore(t, nil)
+	s, clk := newStore(t, func(p *Params) { p.QTTL[0] = time.Hour }) // соседи в карантине весь тест
 	conn := uint64(1)
-	quarantine := func(i int) {
-		k := keyOf(i)
-		s.Seen(k, videoHost(i), conn)
+	kill := func(k Key, host string) {
+		t.Helper()
+		s.Seen(k, host, conn)
 		hard(s, k, conn)
 		conn++
 		clk.Add(time.Second)
 		if c := hard(s, k, conn); c.To != Quarantined {
-			t.Fatalf("node %d: %+v", i, c)
+			t.Fatalf("%v: %+v", k.IP, c)
 		}
 		conn++
 	}
-	quarantine(1)
-	quarantine(2)
-	k3 := keyOf(3)
-	s.Seen(k3, videoHost(3), conn)
-	if c := hard(s, k3, conn); c.To != Quarantined || !strings.Contains(c.Why, "соседи по подсети") {
+	first := func(k Key, host string) Change {
+		t.Helper()
+		s.Seen(k, host, conn)
+		c := hard(s, k, conn)
+		conn++
+		return c
+	}
+	kill(keyOf(1), videoHost(1))
+	kill(keyOf(2), videoHost(2))
+	if c := first(keyOf(3), videoHost(3)); c.To != Suspect {
+		t.Fatalf("nothing served since the deaths (network-wide stall) → ordinary rule: %+v", c)
+	}
+	live := Key{Net: tNet, IP: netip.MustParseAddr("142.250.1.1")}
+	serve := func(s *Store, clk *fakeClock) {
+		clk.Add(100 * time.Millisecond)
+		s.Seen(live, "rr1---sn-live.googlevideo.com", conn)
+		served(s, live, conn) // плеер ушёл на живой узел
+		conn++
+	}
+	serve(s, clk)
+	if c := first(keyOf(4), videoHost(4)); c.To != Quarantined || !strings.Contains(c.Why, "соседи по подсети") {
 		t.Fatalf("neighbour in a sick cluster → quarantine on first death: %+v", c)
 	}
-	conn++
-	other := Key{Net: tNet, IP: netip.MustParseAddr("142.250.1.1")}
-	s.Seen(other, "rr1---sn-other.googlevideo.com", conn)
-	if c := hard(s, other, conn); c.To != Suspect {
+	if c := first(Key{Net: tNet, IP: netip.MustParseAddr("142.250.2.1")}, "rr1---sn-other.googlevideo.com"); c.To != Suspect {
 		t.Fatalf("other subnet keeps the 2-death rule: %+v", c)
 	}
+	// Сеть замолчала уже после карантина соседей (общий обрыв): правило
+	// выключается — данных не было дольше SuspectWindow.
+	serve(s, clk)             // после последней смерти соседей данные были…
+	clk.Add(31 * time.Second) // …но уже давно
+	if c := first(keyOf(5), videoHost(5)); c.To != Suspect {
+		t.Fatalf("stall after the cluster died → ordinary rule: %+v", c)
+	}
+
+	// IPv6: кластер — /64; соседняя /64 той же /48 — другой кластер.
+	v6 := func(s string) Key { return Key{Net: tNet, IP: netip.MustParseAddr(s)} }
+	kill(v6("2a00:1450:4010:c05::a"), "rr1---sn-v6a.googlevideo.com")
+	kill(v6("2a00:1450:4010:c05::b"), "rr2---sn-v6a.googlevideo.com")
+	serve(s, clk)
+	if c := first(v6("2a00:1450:4010:c06::c"), "rr3---sn-v6b.googlevideo.com"); c.To != Suspect {
+		t.Fatalf("another /64 of the same /48 is not the cluster: %+v", c)
+	}
+	if c := first(v6("2a00:1450:4010:c05::d"), "rr4---sn-v6a.googlevideo.com"); c.To != Quarantined {
+		t.Fatalf("same /64 → cluster rule: %+v", c)
+	}
+
 	// Выключено — правило не действует.
 	s2, clk2 := newStore(t, func(p *Params) { p.ClusterSick = -1 })
-	_ = clk2
 	for i := 1; i <= 2; i++ {
 		k := keyOf(i)
 		s2.Seen(k, videoHost(i), uint64(10*i))
 		hard(s2, k, uint64(10*i))
 		hard(s2, k, uint64(10*i+1))
 	}
+	serve(s2, clk2)
 	if c := hard(s2, keyOf(3), 99); c.To != Suspect {
 		t.Fatalf("ClusterSick<0 (выкл.): %+v", c)
 	}

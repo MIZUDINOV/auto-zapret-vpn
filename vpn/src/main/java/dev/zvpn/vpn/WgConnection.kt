@@ -45,6 +45,10 @@ data class WgConnection(val kind: WgConnKind, val text: String) {
                 WgConnection(WgConnKind.CONNECTING, "Подключается…")
             wg.handshakeAgeSec < 0 ->
                 WgConnection(WgConnKind.NO_RESPONSE, "Сервер не отвечает (${formatAge(wg.upSec)} без ответа)")
+            // Рукопожатие было, но данные через сервер не проходят (сеть не
+            // пропускает трафик к серверу — белые списки, роутер без интернета).
+            !wg.responding ->
+                WgConnection(WgConnKind.NO_RESPONSE, "Сервер не отвечает — данные через туннель не проходят")
             wg.handshakeAgeSec > wg.staleAfterSec.ifZero(STALE_SEC) ->
                 WgConnection(WgConnKind.NO_RESPONSE, "Сервер не отвечает (последний ответ ${formatAge(wg.handshakeAgeSec)} назад)")
             else -> WgConnection(WgConnKind.CONNECTED, "Подключён · рукопожатие ${formatAge(wg.handshakeAgeSec)} назад")

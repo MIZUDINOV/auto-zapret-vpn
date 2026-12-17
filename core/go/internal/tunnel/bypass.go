@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -98,7 +99,7 @@ func parseStrategies(ids []string) []desync.Strategy {
 // При неудаче все исходящие соединения закрыты (ok == false), а info — итог
 // попыток для журнала (пишет вызывающий: он знает, будет ли переход на сервер).
 func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.Key, first sniff.First,
-	label policy.Label, app string, dst netip.AddrPort, remote net.Conn, box *connBox) (conn net.Conn, pending []byte, info, winner string, ok bool) {
+	label policy.Label, app string, dst netip.AddrPort, remote net.Conn, box *connBox, late *sync.WaitGroup) (conn net.Conn, pending []byte, info, winner string, ok bool) {
 
 	st := t.cfg.Stats
 	cfg := pol.Config()
@@ -184,7 +185,13 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 		return nil, nil, "сессия сброшена во время обхода", "", false
 	case <-hedge.C:
 		t.cfg.Stats.AutoBypassHedged.Add(1)
+		if late != nil {
+			late.Add(1) // итог попытки придёт после перехода (проба соединения ждёт его)
+		}
 		go func() {
+			if late != nil {
+				defer late.Done()
+			}
 			defer logx.Recover("обход в фоне " + dst.String())
 			defer cancel()
 			d := <-ch

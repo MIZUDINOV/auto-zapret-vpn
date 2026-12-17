@@ -128,6 +128,56 @@ func TestFallbackProbeAndBackoff(t *testing.T) {
 	}
 }
 
+// Пробу получает только подходящее соединение (для видео — узел раздачи):
+// неподходящие после срока идут через сервер и пробу не занимают. Проба,
+// закрывшаяся без итога, отпускается сразу (ProbeEnd) — и только своя.
+func TestFallbackProbeChoiceAndEnd(t *testing.T) {
+	a, c := newFB()
+	k := video("wifi:1")
+	a.Fail(k, "1.1.1.1", "рукопожатие", false)
+	a.Fail(k, "2.2.2.2", "рукопожатие", false)
+	c.add(2*time.Minute + time.Second)
+	if via, at := a.RouteFor(k, false); via == "" || !at.IsZero() {
+		t.Fatalf("unsuitable connection after TTL → via server, no probe: %q %v", via, at)
+	}
+	via, at := a.RouteFor(k, true)
+	if via != "" || at.IsZero() {
+		t.Fatalf("suitable connection gets the probe: %q %v", via, at)
+	}
+	if via, at2 := a.RouteFor(k, true); via == "" || !at2.IsZero() {
+		t.Fatal("while the probe runs, others go via server")
+	}
+	if a.ProbeEnd(k, at.Add(-time.Second)) {
+		t.Fatal("a foreign probe mark must not release the probe")
+	}
+	c.add(time.Second)
+	if !a.ProbeEnd(k, at) {
+		t.Fatal("inconclusive probe is released")
+	}
+	if a.ProbeEnd(k, at) {
+		t.Fatal("released twice")
+	}
+	_, at3 := a.RouteFor(k, true)
+	if at3.IsZero() || at3.Equal(at) {
+		t.Fatal("next suitable connection probes at once, with a new mark")
+	}
+	// Итог пробы (неудача или успех) уже снял её — ProbeEnd ничего не делает.
+	if ev := a.Fail(k, "3.3.3.3", "рукопожатие", false); !ev.Activated || ev.TTL != 5*time.Minute {
+		t.Fatalf("failed probe → next step, got %+v", ev)
+	}
+	if a.ProbeEnd(k, at3) {
+		t.Fatal("probe already concluded by Fail")
+	}
+	// Освобождённая проба ступень не повышает: срок прежний.
+	c.add(5*time.Minute + time.Second)
+	_, at4 := a.RouteFor(k, true)
+	a.ProbeEnd(k, at4)
+	_, at5 := a.RouteFor(k, true)
+	if ev := a.Fail(k, "4.4.4.4", "рукопожатие", false); ev.TTL != 10*time.Minute || at5.IsZero() {
+		t.Fatalf("release does not change the backoff step, got %+v", ev)
+	}
+}
+
 // Проба, о которой никто не отчитался (приложение закрыло соединение рано),
 // не блокирует перепроверку навсегда.
 func TestFallbackProbeTimeout(t *testing.T) {
@@ -299,7 +349,7 @@ func TestFallbackServerDead(t *testing.T) {
 	if a.IsServerDead(p) {
 		t.Fatal("unknown place is fine")
 	}
-	if !a.ServerDead(p) || a.ServerDead(p) {
+	if a.ServerDead(p) || !a.ServerDead(p) || a.ServerDead(p) { // засечка, отметка, уже отмечено
 		t.Fatal("first mark is fresh, second is not")
 	}
 	if !a.IsServerDead(p) || a.IsServerDead(fbNodeKey{Net: "wifi:2", IP: p.IP}) {
@@ -308,6 +358,20 @@ func TestFallbackServerDead(t *testing.T) {
 	c.add(fbServerDeadTTL + time.Second)
 	if a.IsServerDead(p) {
 		t.Fatal("expires")
+	}
+	// Одна случайная неудача — не отметка; удача между неудачами снимает засечку;
+	// вторая неудача позже окна — снова только засечка.
+	q := fbNodeKey{Net: "wifi:1", IP: "142.251.152.0/24"}
+	if a.ServerDead(q) {
+		t.Fatal("single failure is only a strike")
+	}
+	a.ServerReached(q)
+	if a.ServerDead(q) || a.IsServerDead(q) {
+		t.Fatal("success in between resets the strike")
+	}
+	c.add(fbServerDeadWindow + time.Second)
+	if a.ServerDead(q) || a.IsServerDead(q) {
+		t.Fatal("second failure outside the window is a new strike")
 	}
 }
 

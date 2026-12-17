@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -52,9 +53,51 @@ type netTun struct {
 	mtu            int
 	dnsServers     []netip.Addr
 	hasV4, hasV6   bool
+	lastRx         atomic.Int64 // Mono последнего пакета от сервера (расшифрованного), 0 — не было
+	pendingTx      atomic.Int64 // Mono первого пакета к серверу после последнего ответа (0 — всё отвечено)
 }
 
 type Net netTun
+
+// monoBase — начало отсчёта Mono: монотонные часы процесса (перевод
+// системного времени назад или вперёд не ломает сроки живости).
+var monoBase = time.Now()
+
+// Mono — монотонные наносекунды с начала отсчёта (всегда > 0).
+func Mono() int64 { return int64(time.Since(monoBase)) + 1 }
+
+// LastRx — Mono последнего пакета данных от сервера (0 — ни разу).
+func (net *Net) LastRx() int64 { return net.lastRx.Load() }
+
+// PendingTx — Mono, с которого пакеты к серверу уходят без единого ответа
+// (0 — после последней отправки ответ был).
+func (net *Net) PendingTx() int64 { return net.pendingTx.Load() }
+
+// expectsReply — исходящий пакет, на который должен прийти ответ: не ICMP
+// (ошибки «порт недоступен» и т. п. — сами ответ) и не TCP RST.
+func expectsReply(p []byte) bool {
+	var proto byte
+	var l4 []byte
+	switch {
+	case len(p) >= 20 && p[0]>>4 == 4:
+		ihl := int(p[0]&0x0f) * 4
+		proto = p[9]
+		if ihl >= 20 && len(p) > ihl {
+			l4 = p[ihl:]
+		}
+	case len(p) >= 40 && p[0]>>4 == 6:
+		proto, l4 = p[6], p[40:]
+	default:
+		return true
+	}
+	switch proto {
+	case 1, 58: // ICMP, ICMPv6
+		return false
+	case 6: // TCP: флаги — 13-й байт заголовка, RST — 0x04
+		return len(l4) < 14 || l4[13]&0x04 == 0
+	}
+	return true
+}
 
 func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device, *Net, error) {
 	opts := stack.Options{
@@ -142,6 +185,9 @@ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 		return 0, err
 	}
 	sizes[0] = n
+	if tun.pendingTx.Load() == 0 && expectsReply(buf[0][offset:offset+n]) {
+		tun.pendingTx.CompareAndSwap(0, Mono())
+	}
 	return 1, nil
 }
 
@@ -151,6 +197,8 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
 		if len(packet) == 0 {
 			continue
 		}
+		tun.lastRx.Store(Mono())
+		tun.pendingTx.Store(0)
 
 		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
 		switch packet[0] >> 4 {

@@ -98,27 +98,50 @@ type FallbackMemory struct {
 	nodes    map[fbNodeKey]*fbNode
 	episodes map[fbKey]*fbEpisode
 	srvDead  map[fbNodeKey]time.Time // место (подсеть), которое и через сервер не отдаёт данные → до
+	srvFirst map[fbNodeKey]time.Time // первая неудача места через сервер (засечка, на диск не пишется)
 }
 
-// fbServerDeadTTL — сколько помнить, что место не отдаёт данные через сервер.
-const fbServerDeadTTL = 10 * time.Minute
+// fbServerDeadTTL — сколько помнить, что место не отдаёт данные через сервер;
+// fbServerDeadWindow — вторая неудача не позже этого после первой.
+const (
+	fbServerDeadTTL    = 10 * time.Minute
+	fbServerDeadWindow = time.Minute
+)
 
-// ServerDead — место (подсеть узлов) через сервер не ответило на запрос: кэш-
-// узлы провайдера обслуживают только его абонентов. Новый срок — с этого раза.
+// ServerDead — место (подсеть узлов) через сервер не ответило: кэш-узлы
+// провайдера обслуживают только его абонентов. Отметка — со второй неудачи за
+// fbServerDeadWindow без удачи между ними: такие места не отвечают всегда, а
+// одна случайная неудача (перегрузка, потеря) не должна на 10 минут закрывать
+// подсеть, которая только что работала. Новый срок — с этого раза.
 func (a *FallbackMemory) ServerDead(p fbNodeKey) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
-	fresh := !now.Before(a.srvDead[p])
+	if now.Before(a.srvDead[p]) {
+		return false // уже отмечено: срок не продлеваем без нового случая
+	}
+	if first, ok := a.srvFirst[p]; !ok || now.Sub(first) > fbServerDeadWindow {
+		if len(a.srvFirst) >= fbMaxEntries {
+			clear(a.srvFirst)
+		}
+		a.srvFirst[p] = now
+		return false
+	}
+	delete(a.srvFirst, p)
 	if len(a.srvDead) >= fbMaxEntries {
 		clear(a.srvDead)
-	}
-	if !fresh {
-		return false // уже отмечено: срок не продлеваем без нового случая
 	}
 	a.srvDead[p] = now.Add(fbServerDeadTTL)
 	a.dirty()
 	return true
+}
+
+// ServerReached — соединение через сервер к месту удалось: засечка неудачи
+// (ServerDead) была случайной.
+func (a *FallbackMemory) ServerReached(p fbNodeKey) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.srvFirst, p)
 }
 
 // IsServerDead — место сейчас не отдаёт данные через сервер.
@@ -133,7 +156,8 @@ func newFallbackMemory(now func() time.Time) *FallbackMemory {
 		now = time.Now
 	}
 	return &FallbackMemory{now: now, m: map[fbKey]*fbEntry{}, follow: map[fbKey]fbKey{},
-		nodes: map[fbNodeKey]*fbNode{}, episodes: map[fbKey]*fbEpisode{}, srvDead: map[fbNodeKey]time.Time{}}
+		nodes: map[fbNodeKey]*fbNode{}, episodes: map[fbKey]*fbEpisode{}, srvDead: map[fbNodeKey]time.Time{},
+		srvFirst: map[fbNodeKey]time.Time{}}
 }
 
 // Link — группы followers идут через сервер, пока через сервер группа leader
@@ -375,26 +399,53 @@ func (a *FallbackMemory) Success(k fbKey) fbEvent {
 // обход. probe — это соединение пробует обход после срока: держать запасной
 // путь через сервер.
 func (a *FallbackMemory) Route(k fbKey) (viaServer string, probe bool) {
+	via, at := a.RouteFor(k, true)
+	return via, !at.IsZero()
+}
+
+// RouteFor — Route с выбором, кому выдать пробу. canProbe=false — соединение
+// не годится в пробу (не доберёт порога подтверждения, или его ответ привязан к
+// адресу клиента): после срока оно идёт через сервер, проба ждёт подходящее.
+// probeAt — метка выданной пробы (нулевая — пробы нет), по ней ProbeEnd.
+func (a *FallbackMemory) RouteFor(k fbKey, canProbe bool) (viaServer string, probeAt time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
 	e, ok := a.m[k]
 	if !ok || !e.active() || !now.Before(e.until) {
 		if v := a.followVia(k, now); v != "" {
-			return v, false // своя проба — когда отпустит ведущая группа
+			return v, time.Time{} // своя проба — когда отпустит ведущая группа
 		}
 	}
 	if !ok || !e.active() {
-		return "", false
+		return "", time.Time{}
 	}
 	if now.Before(e.until) {
-		return fmt.Sprintf("обход в этой сети не работает (%s) → через сервер ещё %s", e.reason, e.until.Sub(now).Round(time.Second)), false
+		return fmt.Sprintf("обход в этой сети не работает (%s) → через сервер ещё %s", e.reason, e.until.Sub(now).Round(time.Second)), time.Time{}
 	}
 	if e.probing && now.Sub(e.probeAt) < fbProbeTimeout {
-		return "идёт проба обхода → пока через сервер", false
+		return "идёт проба обхода → пока через сервер", time.Time{}
+	}
+	if !canProbe {
+		return "проба обхода — на соединении к узлу раздачи → пока через сервер", time.Time{}
 	}
 	e.probing, e.probeAt = true, now
-	return "", true
+	return "", now
+}
+
+// ProbeEnd — соединение-проба закрылось без итога (не подтвердило обход
+// данными и не провалилось): пробу отпускаем сразу, следующее подходящее
+// соединение пробует снова, а не ждёт fbProbeTimeout через сервер. at —
+// метка из RouteFor: проба, выданная позже другому соединению, не трогается.
+func (a *FallbackMemory) ProbeEnd(k fbKey, at time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e, ok := a.m[k]
+	if !ok || !e.probing || !e.probeAt.Equal(at) {
+		return false
+	}
+	e.probing = false
+	return true
 }
 
 // Peek — через сервер ли группа, без выдачи пробы: для QUIC и для первого
@@ -469,6 +520,7 @@ func (a *FallbackMemory) Forget() (groups, nodes int) {
 	clear(a.m)
 	clear(a.follow)
 	clear(a.srvDead)
+	clear(a.srvFirst)
 	clear(a.nodes)
 	clear(a.episodes)
 	return groups, nodes

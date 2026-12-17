@@ -170,11 +170,11 @@ func TestMarkViaServerProbe(t *testing.T) {
 	clock.add(2*time.Minute + time.Second)
 	tn.markViaServer(pol, &in, label, &fc, false, vdst) // по DNS: пробу не выдаём
 	if fc.probe || in.ViaServer != "" {
-		t.Fatalf("SYN decision after TTL: bypass, no probe yet: %+v %q", fc, in.ViaServer)
+		t.Fatalf("SYN decision after TTL: bypass, no probe yet: %+v %q", &fc, in.ViaServer)
 	}
 	tn.markViaServer(pol, &in, label, &fc, true, vdst) // по SNI: проба этому соединению
 	if !fc.probe || in.ViaServer != "" {
-		t.Fatalf("probe for this connection: %+v %q", fc, in.ViaServer)
+		t.Fatalf("probe for this connection: %+v %q", &fc, in.ViaServer)
 	}
 	tn.markViaServer(pol, &in, label, &fc, true, vdst) // повторно — проба остаётся за ним
 	if d := pol.Decide(in, label, policy.TCP, 443); d.Out != policy.OutDirect || !d.Bypass {
@@ -286,5 +286,78 @@ func TestServerAddrFailed(t *testing.T) {
 	sick := fbTunnel(t, policy.ModeAuto, sickOutbound{loopOutbound{ln.Addr().String()}})
 	if sick.serverAddrFailed(nil, "wifi:test") {
 		t.Fatal("stale WireGuard handshake — the server, not the address")
+	}
+}
+
+// heardStub — сервер с фиксированным признаком «данные приходили недавно».
+type heardStub struct {
+	loopOutbound
+	heard bool
+}
+
+func (h heardStub) ServerHeard(time.Duration) bool { return h.heard }
+func (heardStub) Healthy() bool                    { return true }
+
+// Свежее рукопожатие при мёртвой сети (белые списки, роутер без интернета)
+// адрес не обвиняет: нужны недавние данные от сервера.
+func TestServerAddrFailedNeedsRecentData(t *testing.T) {
+	ln, _ := listen(t)
+	silent := fbTunnel(t, policy.ModeAuto, heardStub{loopOutbound{ln.Addr().String()}, false})
+	if silent.serverAddrFailed(errors.New("timeout"), "wifi:test") {
+		t.Fatal("handshake fresh but no data from the server — the path, not the address")
+	}
+	live := fbTunnel(t, policy.ModeAuto, heardStub{loopOutbound{ln.Addr().String()}, true})
+	if !live.serverAddrFailed(errors.New("timeout"), "wifi:test") {
+		t.Fatal("server delivers data, this address fails → the address is to blame")
+	}
+}
+
+// После срока redirector пробу не получает и идёт через сервер: напрямую он
+// отдал бы плееру кэш-узлы провайдера (замер 2026-12-17). Пробу получает
+// соединение к узлу раздачи.
+func TestMarkViaServerProbeOnlyVideoNode(t *testing.T) {
+	ln, _ := listen(t)
+	tn := fbTunnel(t, policy.ModeAuto, loopOutbound{ln.Addr().String()})
+	pol := tn.cfg.Policy.Load()
+	vdst := netip.MustParseAddrPort("142.250.1.1:443")
+	red := policy.Input{SNI: "redirector.googlevideo.com"}
+	label := pol.Classify(red)
+	if label.Group != "video" {
+		t.Fatalf("label: %+v", label)
+	}
+	k := fbKeyOf("wifi:test", label)
+	clock := &fbClock{t: time.Unix(1_800_000_000, 0)}
+	tn.fb = newFallbackMemory(clock.now)
+	tn.fb.Fail(k, "1.1.1.1", "рукопожатие", false)
+	tn.fb.Fail(k, "2.2.2.2", "рукопожатие", false)
+	clock.add(2*time.Minute + time.Second)
+
+	var fr fbConn
+	tn.markViaServer(pol, &red, label, &fr, true, vdst)
+	if fr.probe || red.ViaServer == "" {
+		t.Fatalf("redirector after TTL: via server, no probe: %+v %q", &fr, red.ViaServer)
+	}
+	node := policy.Input{SNI: "rr1---sn-abc.googlevideo.com"}
+	var fn fbConn
+	tn.markViaServer(pol, &node, label, &fn, true, vdst)
+	if !fn.probe || fn.probeAt.IsZero() || node.ViaServer != "" {
+		t.Fatalf("video node gets the probe: %+v %q", &fn, node.ViaServer)
+	}
+}
+
+func TestProbeHost(t *testing.T) {
+	for _, c := range []struct {
+		group, host string
+		want        bool
+	}{
+		{"video", "rr7---sn-uxaxufvg0-n8ve.googlevideo.com", true},
+		{"video", "redirector.googlevideo.com", false},
+		{"video", "", false},
+		{"api", "youtubei.googleapis.com", true},
+		{"img", "", true},
+	} {
+		if got := probeHost(c.group, c.host); got != c.want {
+			t.Errorf("probeHost(%q, %q) = %v", c.group, c.host, got)
+		}
 	}
 }

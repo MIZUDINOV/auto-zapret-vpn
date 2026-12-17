@@ -478,32 +478,41 @@ func (s *Store) onHard(e *entry, conn uint64, ev Event, now int64, chronic Mode,
 }
 
 // tryQuarantine — вход в карантин (или хронический) после проверки защит 3.3.
-// clusterSick — в подсети узла (/24, IPv6 /48) не меньше ClusterSick других
-// узлов в карантине или хронических (под s.mu).
+// clusterSick — подсеть узла (/24, IPv6 /64) болеет целиком: в ней не меньше
+// ClusterSick других узлов в карантине (или хронических со свежей смертью), а
+// сеть после их последней смерти отдавала данные и отдаёт сейчас (не позже
+// SuspectWindow назад) — значит, болен кластер, а не сеть целиком. При общем
+// обрыве действует обычное правило, без массового карантина (там своё —
+// предохранитель сети). Под s.mu.
 func (s *Store) clusterSick(e *entry, now int64) bool {
 	if s.p.ClusterSick <= 0 {
 		return false
 	}
+	ip := e.key.IP.Unmap()
 	bits := 24
-	if e.key.IP.Is6() && !e.key.IP.Is4In6() {
-		bits = 48
+	if ip.Is6() {
+		bits = 64
 	}
-	place, err := e.key.IP.Prefix(bits)
+	place, err := ip.Prefix(bits)
 	if err != nil {
 		return false
 	}
-	n := 0
+	n, lastDeath := 0, int64(0)
 	for k, x := range s.m {
-		if x == e || x.ns != e.ns || x.until <= now || !place.Contains(k.IP) {
+		if x == e || x.ns != e.ns || x.overCap || x.until <= now || !place.Contains(k.IP.Unmap()) {
 			continue
 		}
-		if x.state == Quarantined || x.state == Chronic {
-			if n++; n >= s.p.ClusterSick {
-				return true
-			}
+		switch {
+		case x.state == Quarantined:
+		case x.state == Chronic && now-x.lastHard < int64(s.p.SuspectWindow):
+		default:
+			continue
 		}
+		n++
+		lastDeath = max(lastDeath, x.lastHard)
 	}
-	return false
+	served := e.ns.lastServed
+	return n >= s.p.ClusterSick && served > lastDeath && now-served < int64(s.p.SuspectWindow)
 }
 
 func (s *Store) tryQuarantine(e *entry, now int64, fromProbation bool, chronic Mode, ch *Change) {

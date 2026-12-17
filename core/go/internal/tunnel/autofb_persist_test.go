@@ -18,6 +18,7 @@ func TestFallbackPersist(t *testing.T) {
 	}
 	a.Link(k, []fbKey{api})
 	a.ServerDead(fbNodeKey{Net: "wifi:1", IP: "46.16.230.0/24"})
+	a.ServerDead(fbNodeKey{Net: "wifi:1", IP: "46.16.230.0/24"})
 	time.Sleep(fbSaveDelay + 300*time.Millisecond)
 
 	b := NewFallbackMemory(path)

@@ -359,6 +359,23 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	pol = t.cfg.Policy.Load() // настройки могли смениться, пока ждали первый пакет
 	label = pol.Classify(in)
 	t.markViaServer(pol, &in, label, &fc, true, dst)
+	if fc.probe {
+		// Проба без итога отпускается сразу, а не держит группу на сервере до
+		// fbProbeTimeout — но только после всех итогов этого соединения:
+		// afterBypass (синхронно) и попыток обхода, доигрываемых в фоне после
+		// перехода на сервер (fc.late). Итог сам снимает пробу (Fail, Weak,
+		// Success), тогда ProbeEnd ничего не делает.
+		defer func() {
+			k, at := fc.probeKey, fc.probeAt
+			go func() {
+				defer logx.Recover("AUTO: конец пробы " + dst.String())
+				fc.late.Wait()
+				if t.fb.ProbeEnd(k, at) {
+					logx.Infof("%s [%s]: проба обхода (%s) закрылась без итога → пробует следующее соединение к узлу", fbBackTag, k, dst)
+				}
+			}()
+		}()
+	}
 	dec = pol.Decide(in, label, policy.TCP, dst.Port())
 	sess.setService(label)
 	// Метка из DNS при ECH-фолбэке (Chrome шлёт GREASE ECH всегда) может быть
@@ -433,7 +450,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			}
 			spare = t.preDialWG(dst, after)
 		}
-		nr, pending, info, win, ok := t.runBypass(bctx, pol, bypassKey, first, label, in.App, dst, remote, box)
+		nr, pending, info, win, ok := t.runBypass(bctx, pol, bypassKey, first, label, in.App, dst, remote, box, &fc.late)
 		switch {
 		case ok:
 			// ClientHello уже ушёл в Establish — учитываем его в счётчиках.
@@ -453,9 +470,8 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			t0 := time.Now()
 			wc, how, err := t.dialServerFallback(dst, spare)
 			spare = nil
-			if err != nil && t.serverAddrFailed(err, bypassKey.Net) {
-				t.markServerDead(dst, "через сервер не подключается")
-				if rc, _, rerr := t.redirectViaServer(label, in.App, dst); rerr == nil {
+			if err != nil {
+				if rc, rerr := t.retryViaServerDNS(label, in.App, dst, err, bypassKey.Net); rerr == nil {
 					wc, err, how = rc, nil, how+" → адрес имени по DNS сервера"
 				}
 			}
@@ -482,6 +498,8 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			case pol.Config().Mode != policy.ModeAuto:
 			case t.wgOut() == nil:
 				why = "AUTO, но сервер не поднят"
+			case !t.autoFB(pol):
+				why = "AUTO, но сервер не отвечает — остаёмся на обходе"
 			default:
 				why = "AUTO, но соединение сброшено или сеть сменилась"
 			}
@@ -524,6 +542,11 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	var sw *serverWatch      // AUTO: соединение через сервер к узлу видео
 	if out == policy.OutWG && multiNodeGroup(label.Group) && t.autoFB(pol) {
 		sw = &serverWatch{}
+		if len(first.Raw) > 0 && len(serverFirst) == 0 {
+			// ClientHello уйдёт через сервер первым (skipUp: в observeUp его
+			// не видно) — сервер должен ответить на него.
+			sw.armHello(time.Now())
+		}
 		if tl == nil {
 			tl = newFlowTimeline(start)
 		}

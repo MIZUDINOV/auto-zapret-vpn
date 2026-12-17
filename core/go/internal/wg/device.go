@@ -38,10 +38,11 @@ type Device struct {
 	closed    bool
 
 	started  time.Time
-	timing   timing // пороги статуса — по таймерам конфига (AmneziaWG 3 их меняет)
-	health   atomic.Pointer[healthMark]
+	timing   timing         // пороги статуса — по таймерам конфига (AmneziaWG 3 их меняет)
 	kickTo   netip.AddrPort // куда слать пакет-«толчок» (внутри AllowedIPs)
 	lastKick atomic.Int64   // unix-нано последнего толчка
+
+	live liveness // живость пути через сервер (liveness.go)
 }
 
 // kickEvery — толчки не чаще: библиотека и так повторяет рукопожатие раз в RekeyTimeout.
@@ -104,15 +105,26 @@ func Start(cfg *Config, name string, protect Protector, resolve Resolver) (*Devi
 	d := &Device{name: name, cfg: cfg, dev: dev, net: tnet, resolve: resolve, endpoints: eps,
 		started: time.Now(), kickTo: kickTarget(cfg), timing: timingOf(cfg)}
 	logx.Infof("WireGuard: сервер «%s» %s, протокол %s, адрес в туннеле %v, MTU %d", name, d.endpointText(), cfg.Summary().Protocol, cfg.Addresses, cfg.mtu())
-	d.kick() // рукопожатие сразу, а не при первом пакете приложений: UI видит «подключён»
+	// Рукопожатие сразу, а не при первом пакете приложений: UI видит
+	// «подключён». Толчок — и первая проба живости (liveness.go).
+	d.live.start(d)
 	return d, nil
 }
 
-// kickTarget — адрес для пакета-толчка: должен попасть в AllowedIPs, иначе
-// wireguard-go его отбросит и рукопожатия не будет. DNS из конфига, затем
-// 1.1.1.1:53 (полный туннель), затем первый адрес первой разрешённой подсети.
+// kickTarget — адрес для пакета-толчка: должен попасть в AllowedIPs (иначе
+// wireguard-go его отбросит и рукопожатия не будет) и в семейство адресов
+// туннеля (IPv6-DNS при туннеле без IPv6 не достижим). DNS из конфига —
+// сначала IPv4, затем 1.1.1.1:53 (полный туннель), затем первый адрес первой
+// разрешённой подсети.
 func kickTarget(c *Config) netip.AddrPort {
 	allowed := func(a netip.Addr) bool {
+		fam := len(c.Addresses) == 0 // семейства туннеля неизвестны — не отсеиваем
+		for _, ta := range c.Addresses {
+			fam = fam || ta.Addr().Is4() == a.Is4()
+		}
+		if !fam {
+			return false
+		}
 		for _, p := range c.Peers {
 			for _, pf := range p.AllowedIPs {
 				if pf.Contains(a) {
@@ -122,9 +134,11 @@ func kickTarget(c *Config) netip.AddrPort {
 		}
 		return false
 	}
-	for _, d := range c.DNS {
-		if allowed(d) {
-			return netip.AddrPortFrom(d, 53)
+	for _, v4 := range []bool{true, false} {
+		for _, d := range c.DNS {
+			if d.Is4() == v4 && allowed(d) {
+				return netip.AddrPortFrom(d, 53)
+			}
 		}
 	}
 	if a := netip.MustParseAddr("1.1.1.1"); allowed(a) {
@@ -142,16 +156,21 @@ func kickTarget(c *Config) netip.AddrPort {
 	return netip.AddrPort{}
 }
 
-// kick — один байт UDP в туннель: wireguard-go начинает рукопожатие, если
-// ключей сессии нет или они старше 2 минут. Без него рукопожатие было бы только
-// при трафике приложений, и статус «подключён» нельзя было бы показать честно.
-func (d *Device) kick() {
+// kick — пакет в туннель: wireguard-go начинает рукопожатие, если ключей
+// сессии нет или они старше 2 минут. Без него рукопожатие было бы только при
+// трафике приложений, и статус «подключён» нельзя было бы показать честно.
+// Если можно, толчок — проба живости (DNS-запрос, liveness.go). force — без
+// ограничения частоты kickEvery.
+func (d *Device) kick(force bool) {
 	if !d.kickTo.IsValid() {
 		return
 	}
 	now := time.Now().UnixNano()
 	last := d.lastKick.Load()
-	if now-last < int64(kickEvery) || !d.lastKick.CompareAndSwap(last, now) {
+	if (!force && now-last < int64(kickEvery)) || !d.lastKick.CompareAndSwap(last, now) {
+		return
+	}
+	if d.live.sendProbe(uint16(now)) {
 		return
 	}
 	c, err := d.net.DialUDPAddrPort(netip.AddrPort{}, d.kickTo)
@@ -229,34 +248,6 @@ func (d *Device) HasIPv6() bool {
 	return false
 }
 
-// Healthy — сервер отвечает: рукопожатие было и не старше порога «не отвечает»,
-// или устройство только поднялось и ещё ждёт первого (кик — сразу при старте).
-//
-// Зовётся на каждое соединение и DNS-запрос режима AUTO — итог кэшируется на
-// секунду (Status читает состояние wireguard-go через IpcGet).
-func (d *Device) Healthy() bool {
-	now := time.Now().UnixNano()
-	if c := d.health.Load(); c != nil && now-c.at < int64(time.Second) {
-		return c.ok
-	}
-	ok := d.healthy()
-	d.health.Store(&healthMark{at: now, ok: ok})
-	return ok
-}
-
-type healthMark struct {
-	at int64
-	ok bool
-}
-
-func (d *Device) healthy() bool {
-	st := d.Status()
-	if st.HandshakeAgeSec < 0 {
-		return st.UpSec < int64(d.timing.connectTimeout/time.Second)
-	}
-	return st.HandshakeAgeSec <= int64(d.timing.staleAfter/time.Second)
-}
-
 // DialUDP открывает «подключённый» UDP-сокет к dst через сервер.
 func (d *Device) DialUDP(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
 	c, err := d.net.DialUDPAddrPort(netip.AddrPort{}, dst)
@@ -298,8 +289,19 @@ func (d *Device) Rebind() {
 	if err := d.dev.BindUpdate(); err != nil {
 		logx.Warnf("WireGuard: сокеты не пересозданы после смены сети: %v", err)
 	}
-	d.lastKick.Store(0)
-	d.kick() // новое рукопожатие через новую сеть сразу
+	// Рукопожатие через новую сеть сразу: после долгой мёртвой сети ключи
+	// сессии устарели, а повтор по таймеру wireguard-go — до RekeyTimeout
+	// (5 с) позже. Со свежими ключами это лишь их смена, данные не рвутся;
+	// частоту ограничивает сама библиотека.
+	for i := range d.cfg.Peers {
+		if p := d.dev.LookupPeer(device.NoisePublicKey(d.cfg.Peers[i].PublicKey)); p != nil {
+			p.SendHandshakeInitiation(false)
+		}
+	}
+	// Путь через новую сеть не доказан, пока сервер не ответит: проба сразу.
+	// Ключи сессии моложе 2 минут — рукопожатия wireguard-go сам не начнёт,
+	// и без пробы мёртвая новая сеть (белые списки) выглядела бы живой.
+	d.live.episode(d, true)
 }
 
 // Status — состояние для UI и журнала.
@@ -311,11 +313,14 @@ type Status struct {
 	UpSec           int64  `json:"upSec"`           // сколько секунд устройство поднято
 	// Пороги для UI (по таймерам конфига): рукопожатие старше StaleAfterSec —
 	// «не отвечает»; без рукопожатия дольше ConnectTimeoutSec после подъёма — тоже.
-	StaleAfterSec     int64  `json:"staleAfterSec"`
-	ConnectTimeoutSec int64  `json:"connectTimeoutSec"`
-	Rx                int64  `json:"rx"`
-	Tx                int64  `json:"tx"`
-	Error             string `json:"error,omitempty"`
+	StaleAfterSec     int64 `json:"staleAfterSec"`
+	ConnectTimeoutSec int64 `json:"connectTimeoutSec"`
+	// Responding — путь через сервер передаёт данные (проба живости, см.
+	// watch): «не отвечает» видно за секунды, а не по возрасту рукопожатия.
+	Responding bool   `json:"responding"`
+	Rx         int64  `json:"rx"`
+	Tx         int64  `json:"tx"`
+	Error      string `json:"error,omitempty"`
 }
 
 // Status читает счётчики wireguard-go. Ответ IpcGet содержит ключи — из него
@@ -324,7 +329,8 @@ func (d *Device) Status() Status {
 	st := Status{Up: true, Server: d.name, Endpoint: d.endpointText(), HandshakeAgeSec: -1,
 		UpSec:             int64(time.Since(d.started) / time.Second),
 		StaleAfterSec:     int64(d.timing.staleAfter / time.Second),
-		ConnectTimeoutSec: int64(d.timing.connectTimeout / time.Second)}
+		ConnectTimeoutSec: int64(d.timing.connectTimeout / time.Second),
+		Responding:        d.Healthy()}
 	dump, err := d.dev.IpcGet()
 	if err != nil {
 		st.Error = err.Error()
@@ -352,7 +358,7 @@ func (d *Device) Status() Status {
 	// Рукопожатия нет или оно устарело — подталкиваем, пока кто-то смотрит на
 	// статус (UI опрашивает раз в секунду только при открытом экране).
 	if st.HandshakeAgeSec < 0 || st.HandshakeAgeSec > int64(d.timing.kickAfter/time.Second) {
-		d.kick()
+		d.kick(false)
 	}
 	return st
 }
@@ -366,6 +372,7 @@ func (d *Device) Close() {
 	}
 	d.closed = true
 	d.mu.Unlock()
+	d.live.stop()
 	d.dev.Close()
 	logx.Infof("WireGuard: сервер «%s» отключён", d.name)
 }
