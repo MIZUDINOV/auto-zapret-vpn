@@ -61,6 +61,11 @@ data class CoreStats(
     val autoRecoverN: Long = 0,
     val autoRecoverMsSum: Long = 0,
     val autoRecoverMsMax: Long = 0,
+    /**
+     * Режим «Обход»: группы сервисов, у которых обход в этой сети сейчас не
+     * работает («YouTube·video»), — показываются ошибкой на экране.
+     */
+    val bypassDown: List<String> = emptyList(),
 ) {
     val dialErrors: Long get() = dialTimeout + dialRefused + dialUnreachable + dialProtect + dialOther
 
@@ -85,6 +90,7 @@ data class CoreStats(
                 keptOnNetChange = l("keptOnNetChange"), autoFallbackNow = l("autoFallbackNow"),
                 autoNodesNow = l("autoNodesNow"), autoSwitchN = l("autoSwitchN"), autoSwitchMsSum = l("autoSwitchMsSum"),
                 autoRecoverN = l("autoRecoverN"), autoRecoverMsSum = l("autoRecoverMsSum"), autoRecoverMsMax = l("autoRecoverMsMax"),
+                bypassDown = o.optJSONArray("bypassDown")?.let { a -> List(a.length()) { a.optString(it) } }.orEmpty(),
             )
         }
     }

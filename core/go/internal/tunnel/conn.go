@@ -270,6 +270,9 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			logx.Every("tcp-fail "+reason+" "+t.groupKey(dst), dialLogEvery, logx.Info,
 				"tcp [%s] %s: не подключается (%s) за %d мс → RST приложению",
 				who(label, in.App), dst, reason, time.Since(start).Milliseconds())
+			if dec.Bypass && out == policy.OutDirect && isBlock(err) {
+				t.bypassFailed(pol, label, dst, "подключение: "+reason)
+			}
 		}
 		r.Complete(true)
 		return
@@ -505,6 +508,9 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			}
 			logx.Every("bypass-fail "+bypassKey.Service+"·"+bypassKey.Group+" "+dst.Addr().String(), 30*time.Second, logx.Info,
 				"обход [%s] %s: %s → RST приложению (%s)", who(label, in.App), dst, info, why)
+			if bctx.Err() == nil && t.netKey() == bypassKey.Net {
+				t.bypassFailed(pol, label, dst, info)
+			}
 			relay.Abort(client)
 			return
 		}

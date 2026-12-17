@@ -56,6 +56,20 @@ class YtMeasureTest {
         fun attempt(c: Ctx): Outcome
     }
 
+    /** Настройки поворота экрана пользователя: автоповорот (0/1) и зафиксированная ориентация. */
+    private fun savedRotation(): Pair<String, String> = Pair(
+        dev.executeShellCommand("settings get system accelerometer_rotation").trim(),
+        dev.executeShellCommand("settings get system user_rotation").trim(),
+    )
+
+    private fun restoreRotation(saved: Pair<String, String>) {
+        val (auto, user) = saved
+        runCatching {
+            if (user.toIntOrNull() != null) dev.executeShellCommand("settings put system user_rotation $user")
+            if (auto.toIntOrNull() != null) dev.executeShellCommand("settings put system accelerometer_rotation $auto")
+        }
+    }
+
     @Test
     fun measure() {
         val scen: Scenario = when (p.mode) {
@@ -69,8 +83,10 @@ class YtMeasureTest {
         rec.info("серия ${rec.run}: $p; CSV ${rec.path}")
         val idx = mutableMapOf<String, Int>()
         var aborted: String? = null
-        // На время серии — только портрет (авто-поворот телефона и полноэкранный плеер ломают геометрию);
-        // в finally поворот снова отдаётся системе.
+        // На время серии — только портрет (авто-поворот телефона и полноэкранный плеер ломают геометрию).
+        // Настройки поворота пользователя запоминаем и в finally возвращаем как были: unfreezeRotation()
+        // включил бы автоповорот, даже если он был выключен.
+        val rotation = savedRotation()
         runCatching { dev.setOrientationPortrait() }
         try {
             blocks@ for (b in p.schedule()) {
@@ -99,7 +115,7 @@ class YtMeasureTest {
         } finally {
             if (p.withArms) sh.overrides(p.finalOverrides)
             yt.pause()
-            runCatching { dev.unfreezeRotation() }
+            restoreRotation(rotation)
         }
         aborted?.let {
             rec.info("серия прервана: $it")

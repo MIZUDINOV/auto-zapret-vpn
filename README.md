@@ -4,6 +4,11 @@ Android-приложение (без root): VPN, в котором YouTube и In
 
 **Текущее состояние:** туннель с определением сервисов (по приложению, SNI, DNS), свой DNS, журнал; обход DPI для YouTube без сервера (разрезы, tlsrec, OOB, disorder, fake с TTL по числу хопов) с автоподбором стратегии и запоминанием её для сети и группы сервиса — на домашней сети с ТСПУ работают лента, API и видео; WireGuard и AmneziaWG 1–3.1 (amneziawg-go): импорт конфигов из файла, QR-кода или текста, несколько серверов, режимы «WireGuard» и «Авто»; в «Авто» — переход с обхода на сервер при блокировке, неудаче рукопожатия и зависании (см. «Режим «Авто»: переход на сервер»).
 
+Документы:
+
+- [BYPASS.md](BYPASS.md) — устройство модуля обхода, выбор приёмов (zapret2, ByeDPI, что применимо без root), подбор и память стратегий, все настройки;
+- [RESULTS.md](RESULTS.md) — результаты тестов по ТЗ, что ограничивает скорость, что не проверено, известные ограничения.
+
 ## Устройство
 
 | Модуль | Что внутри |
@@ -64,7 +69,7 @@ QR-сканер — Google Code Scanner из сервисов Google Play: ра�
 
 ## Режим «Авто»: переход на сервер
 
-YouTube (и сервисы с маршрутом «обход») сначала идут напрямую с обходом DPI; если обход не работает или соединение зависает — через сервер WireGuard. В режиме «Обход» на сервер не переходим никогда.
+YouTube (и сервисы с маршрутом «обход») сначала идут напрямую с обходом DPI; если обход не работает или соединение зависает — через сервер WireGuard. В режиме «Обход» на сервер не переходим никогда: если обход группы в этой сети не работает (3 неудачи соединений за минуту без подтверждения данными), экран показывает ошибку «Обход не работает в этой сети» с сервисом и группой, в журнале — строка `обход [YouTube·video @ сеть] в этой сети не работает`.
 
 Незаметно для приложения путь меняется, пока ему не ушёл ни один байт ответа сервера: ClientHello приложения лежит в ядре целиком и повторяется через сервер в новом соединении.
 
@@ -107,15 +112,23 @@ adb logcat -s zv-core zv-app
 
 ## Лицензии зависимостей
 
-| Проект | Лицензия |
-|---|---|
-| gVisor (netstack) | Apache-2.0 |
-| golang.org/x/net, x/sys, x/time, x/exp | BSD-3-Clause |
-| github.com/google/btree | Apache-2.0 |
-| amneziawg-go/v3 (форк wireguard-go, github.com/amnezia-vpn/amneziawg-go); копия `tun/netstack` wireguard-go в `core/go/internal/wg/netstack` | MIT |
-| golang.org/x/crypto | BSD-3-Clause |
-| Google Play services code scanner | [Условия Google APIs](https://developers.google.com/terms) |
-| AndroidX, Jetpack Compose, Material 3 | Apache-2.0 |
-| Kotlin, kotlinx.coroutines | Apache-2.0 |
+| Проект | Версия | Лицензия |
+|---|---|---|
+| gVisor (netstack) | `v0.0.0-20261212145829-dc9e2b7582b3` | Apache-2.0 |
+| amneziawg-go/v3 (форк wireguard-go, github.com/amnezia-vpn/amneziawg-go); копия `tun/netstack` wireguard-go в `core/go/internal/wg/netstack` | v3.1.20261116 | MIT |
+| golang.org/x/net, x/sys, x/crypto, x/time, x/exp | v0.65.0, v0.51.0, v0.61.0, v0.15.0, `v0.0.0-20250711185948` | BSD-3-Clause |
+| github.com/google/btree | v1.1.3 | Apache-2.0 |
+| Go | 1.27.4 | BSD-3-Clause |
+| Google Play services code scanner | 16.1.0 | [Условия Google APIs](https://developers.google.com/terms) |
+| AndroidX (core-ktx 1.19.1, activity-compose 1.13.0, lifecycle 2.11.1), Jetpack Compose и Material 3 (BOM 2026.12.00) | | Apache-2.0 |
+| Kotlin, kotlinx.coroutines | 2.5.0, 1.11.0 | Apache-2.0 |
+| Тесты: JUnit, UI Automator, org.json | 4.13.2, 2.4.1, 20250517 | EPL-1.0, Apache-2.0, JSON (public domain) |
+
+Источники приёмов обхода (подробно — в [BYPASS.md](BYPASS.md#источники-и-заимствования)):
+
+| Проект | Версия | Лицензия | Что взято |
+|---|---|---|---|
+| [ByeDPI](https://github.com/hufrea/byedpi) | v17.3 (`97bdf6b`) | MIT | Позиции, `tlsrec`, отправка частей с ожиданием, OOB, подделка через `vmsplice`/`splice` — перенесены на Go; идея повтора первого пакета на новом сокете |
+| [zapret2](https://github.com/bol-van/zapret2) | `d81c10c` | MIT | QUIC Initial `www.google.com` (`tunnel/fake`), идеи стратегий YouTube и детекторов неудачи, порядок проверки blockcheck2 |
 
 Код GPL-проектов (ByeDPIAndroid, ByeByeDPI) не используется.

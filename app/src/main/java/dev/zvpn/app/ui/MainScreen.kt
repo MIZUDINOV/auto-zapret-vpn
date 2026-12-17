@@ -1,18 +1,23 @@
 package dev.zvpn.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -56,10 +61,15 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
     val conn = WgConnection.of(status, mode, traffic?.wg, online)
 
     Scaffold(topBar = { TopAppBar(title = { Text("ZVPN") }) }) { padding ->
+        // Прокрутка: в альбомной ориентации или с длинной карточкой статуса экран
+        // не помещается. Не меньше высоты окна — веса распределяют свободное место,
+        // как без прокрутки.
+        BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .heightIn(min = maxHeight)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
             StatusCard(status, mode, wg.active, conn, traffic)
@@ -98,6 +108,7 @@ fun MainScreen(onConnect: () -> Unit, onDisconnect: () -> Unit, onShareJournal: 
                     )
                 }
             }
+        }
         }
     }
 
@@ -144,6 +155,9 @@ private fun StatusCard(status: VpnStatus, mode: VpnMode, server: WgServer?, conn
             if (status is VpnStatus.Running && mode.needsServer && server != null) {
                 WgConnectionLine(conn, Modifier.padding(top = 4.dp))
             }
+            // ТЗ: в режиме «Обход» неудача обхода — ошибка на экране, без скрытого перехода на сервер.
+            val down = traffic?.stats?.bypassDown.orEmpty()
+            if (status is VpnStatus.Running && mode == VpnMode.DIRECT && down.isNotEmpty()) BypassDownNote(down)
             if (status is VpnStatus.Running && traffic != null) TrafficInfo(traffic)
         }
     }
@@ -158,6 +172,41 @@ private fun routeText(mode: VpnMode, server: WgServer?): String {
     }
 }
 
+
+@Composable
+private fun BypassDownNote(groups: List<String>) {
+    Surface(
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Обход не работает в этой сети", style = MaterialTheme.typography.titleSmall)
+            Text(bypassDownText(groups), style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "В режиме «Обход» на сервер не переключаемся. Чтобы при неудаче обхода трафик шёл через сервер, выберите режим «Авто».",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+/** «YouTube·video», «YouTube·api» → «YouTube: видео, лента и поиск». */
+internal fun bypassDownText(groups: List<String>): String =
+    groups.groupBy({ it.substringBefore('·') }, { groupTitle(it.substringAfter('·', "")) })
+        .entries.joinToString("; ") { (svc, gs) -> "$svc: ${gs.distinct().joinToString(", ")}" }
+
+private fun groupTitle(id: String): String = when (id) {
+    "video" -> "видео"
+    "api" -> "лента и поиск"
+    "img" -> "картинки"
+    "main" -> "основное"
+    "cdn" -> "фото и видео"
+    "aux" -> "вспомогательное"
+    "other", "" -> "прочее"
+    else -> id
+}
 
 /** Скорость считает сервис (раз в секунду), здесь только показ. */
 @Composable

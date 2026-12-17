@@ -605,12 +605,20 @@ func zvStats() *C.char {
 	c := counters
 	t := current
 	mu.Unlock()
+	out := map[string]any{}
 	if t != nil {
 		t.SyncNodeStats()     // счётчики кэша здоровья узлов — за этот сеанс VPN
 		t.SyncFallbackStats() // AUTO: сколько групп сейчас через сервер
+		// «Обход»: группы, у которых обход в этой сети не работает (ошибка на экране).
+		if down := t.BypassDown(); len(down) > 0 {
+			out["bypassDown"] = down
+		}
 	}
-	b, _ := json.Marshal(c.Snapshot())
-	return C.CString(string(b))
+	for k, v := range c.Snapshot() {
+		out[k] = v
+	}
+	b, _ := json.Marshal(out)
+	return C.CString(jni.ToModified(string(b)))
 }
 
 // zvJournal возвращает записи журнала с номером больше since (не больше max),

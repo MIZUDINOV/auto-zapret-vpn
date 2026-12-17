@@ -1426,4 +1426,5 @@ func (t *Tunnel) confirm(key bypass.Key, id string) {
 	t.cfg.Stats.BypassConfirmed.Add(1)
 	t.cfg.Selector.Confirm(key, id)
 	t.fbSuccess(key) // AUTO: обход работает (данными, а не одним ServerHello)
+	t.bh.ok(bhKeyOf(key))
 }

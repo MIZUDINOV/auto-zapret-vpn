@@ -125,6 +125,7 @@ type Tunnel struct {
 	rejectMu     sync.Mutex
 	rejected     map[flowKey]flowVerdict // UDP-потоки с принятым решением (QUIC reject/drop)
 	fb           *FallbackMemory         // AUTO: группы, у которых обход в этой сети не работает
+	bh           *bypassHealth           // «Обход»: группы, у которых обход в этой сети не работает (экран)
 	netChangedAt atomic.Int64            // unix-нано последней смены сети (ResetDirect)
 	rttMu        sync.Mutex
 	connAvg      map[string]time.Duration // типичное время прямого подключения по сетям (порог гонки)
@@ -189,7 +190,7 @@ func Start(cfg Config) (*Tunnel, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}, fb: cfg.Fallback}
+	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}, fb: cfg.Fallback, bh: newBypassHealth()}
 	if t.fb == nil {
 		t.fb = newFallbackMemory(nil)
 	}
