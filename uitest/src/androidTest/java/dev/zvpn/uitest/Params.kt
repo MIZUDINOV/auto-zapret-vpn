@@ -69,6 +69,10 @@ internal class Params(private val b: Bundle) {
     val listTop = int("listTop", if (mode == "related") 1000 else 300)
     val thumbRow = int("thumbRow", 670)
     val barY = int("barY", 685)
+    // blindY — запасной режим, если карточки выдачи не видны в дереве доступности
+    // (YouTube 21.50 с конца 2026-12-17 их не отдаёт): нажимать карточку по y и
+    // листать список на cardOffset+blindY-150 (высота карточки). 0 — выключено.
+    val blindY = int("blindY", 0)
 
     // cycle — номер цикла шаблона (ABBA): один запрос на весь цикл, чтобы армы листали один и тот же список.
     data class Block(val k: Int, val arm: String, val count: Int, val overrides: String?, val cycle: Int)

@@ -62,7 +62,13 @@ internal class YouTube(
         return waitList(20_000)
     }
 
-    fun waitList(timeoutMs: Long): Boolean = dev.wait(Until.hasObject(menu), timeoutMs) == true
+    fun waitList(timeoutMs: Long): Boolean {
+        if (dev.wait(Until.hasObject(menu), if (p.blindY > 0) minOf(timeoutMs, 4000) else timeoutMs) == true) return true
+        if (p.blindY <= 0) return false
+        // Вслепую: строка поиска на месте — считаем, что выдача загрузилась.
+        dev.waitForIdle(2000)
+        return dev.hasObject(By.pkg(PKG).desc("Голосовой поиск"))
+    }
 
     fun pause() {
         dev.pressKeyCode(KeyEvent.KEYCODE_MEDIA_PAUSE)
@@ -83,6 +89,7 @@ internal class YouTube(
      */
     fun cardY(): Int? = menuButtons().map { it.top - p.cardOffset }
         .filter { it >= p.listTop && it <= h - 590 }.minOrNull()
+        ?: p.blindY.takeIf { it > 0 && dev.hasObject(By.pkg(PKG).desc("Голосовой поиск")) }
 
     /**
      * Сдвинуть список вверх на d пикселей: медленно (800 px/с, как `input swipe` 1200 px
