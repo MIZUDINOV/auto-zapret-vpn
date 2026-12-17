@@ -16,6 +16,26 @@ import (
 // Endpoint: системного резолвера у Go на Android нет (нет /etc/resolv.conf).
 // IPv4-адреса — первыми: через IPv4 сервер доступен почти в любой сети.
 func (f *Forwarder) LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
+	return f.lookup(ctx, host, func(q []byte) ([]byte, error) {
+		return f.exchange(ctx, q, false) // адрес сервера WireGuard через сам сервер не узнать
+	})
+}
+
+// LookupIPServer — адреса имени по DNS сервера WireGuard (режим AUTO: адрес
+// от DNS провайдера оказался его встроенным кэш-узлом, через сервер
+// недоступным). Без пути через сервер — ошибка.
+func (f *Forwarder) LookupIPServer(ctx context.Context, host string) ([]netip.Addr, error) {
+	v := f.serverVia.Load()
+	if v == nil {
+		v = f.via.Load()
+	}
+	if v == nil {
+		return nil, ErrNoUpstream
+	}
+	return f.lookup(ctx, host, func(q []byte) ([]byte, error) { return f.exchangeVia(ctx, v, q) })
+}
+
+func (f *Forwarder) lookup(ctx context.Context, host string, exchange func(q []byte) ([]byte, error)) ([]netip.Addr, error) {
 	if a, err := netip.ParseAddr(host); err == nil {
 		return []netip.Addr{a.Unmap()}, nil
 	}
@@ -30,7 +50,7 @@ func (f *Forwarder) LookupIP(ctx context.Context, host string) ([]netip.Addr, er
 		if err != nil {
 			return nil, err
 		}
-		resp, err := f.exchange(ctx, q, false) // адрес сервера WireGuard через сам сервер не узнать
+		resp, err := exchange(q)
 		if err != nil {
 			lastErr = err
 			continue

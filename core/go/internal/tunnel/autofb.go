@@ -55,18 +55,224 @@ type fbEntry struct {
 
 func (e *fbEntry) active() bool { return !e.until.IsZero() }
 
-// autoFallback — состояние по группам. Безопасно для одновременного вызова.
-type autoFallback struct {
-	mu  sync.Mutex
-	now func() time.Time
-	m   map[fbKey]*fbEntry
+// fbNodeKey — узел (адрес сервера) в сети.
+type fbNodeKey struct{ Net, IP string }
+
+func (k fbNodeKey) String() string { return k.IP + " @" + k.Net }
+
+// fbNode — узел, который напрямую не отдал данные: соединения к нему — через
+// сервер сразу, с первой неудачи (переподключение приложения к тому же узлу
+// не ждёт второй). Группа целиком — только после неудач на разных узлах.
+type fbNode struct {
+	until  time.Time
+	level  int
+	reason string
 }
 
-func newAutoFallback(now func() time.Time) *autoFallback {
+// fbNodeRepeat — повтор неудачи узла в течение этого времени после прошлого
+// срока — следующая ступень fbTTL.
+const fbNodeRepeat = 10 * time.Minute
+
+// fbEpisode — эпизод неудачи группы: с первой неудачи до первых данных через
+// сервер (ТЗ: «время восстановления загрузки»).
+type fbEpisode struct {
+	at   time.Time
+	kind string
+	done bool
+}
+
+// fbEpisodeMax — эпизод без восстановления дольше — забываем (не мерим).
+const fbEpisodeMax = 5 * time.Minute
+
+// FallbackMemory — состояние по группам и узлам. Безопасно для одновременного
+// вызова. Живёт дольше туннеля (в мосте) и сохраняется на диск: ТЗ — «рабочий
+// вариант запоминать для сети».
+type FallbackMemory struct {
+	path     string        // файл памяти; "" — только в памяти
+	save     chan struct{} // сигнал сохранить (с задержкой)
+	writeMu  sync.Mutex    // запись файла: отложенная и Flush по очереди
+	mu       sync.Mutex
+	now      func() time.Time
+	m        map[fbKey]*fbEntry
+	follow   map[fbKey]fbKey // группа → группа сервиса, за которой она идёт через сервер
+	nodes    map[fbNodeKey]*fbNode
+	episodes map[fbKey]*fbEpisode
+	srvDead  map[fbNodeKey]time.Time // место (подсеть), которое и через сервер не отдаёт данные → до
+}
+
+// fbServerDeadTTL — сколько помнить, что место не отдаёт данные через сервер.
+const fbServerDeadTTL = 10 * time.Minute
+
+// ServerDead — место (подсеть узлов) через сервер не ответило на запрос: кэш-
+// узлы провайдера обслуживают только его абонентов. Новый срок — с этого раза.
+func (a *FallbackMemory) ServerDead(p fbNodeKey) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	fresh := !now.Before(a.srvDead[p])
+	if len(a.srvDead) >= fbMaxEntries {
+		clear(a.srvDead)
+	}
+	if !fresh {
+		return false // уже отмечено: срок не продлеваем без нового случая
+	}
+	a.srvDead[p] = now.Add(fbServerDeadTTL)
+	a.dirty()
+	return true
+}
+
+// IsServerDead — место сейчас не отдаёт данные через сервер.
+func (a *FallbackMemory) IsServerDead(p fbNodeKey) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.now().Before(a.srvDead[p])
+}
+
+func newFallbackMemory(now func() time.Time) *FallbackMemory {
 	if now == nil {
 		now = time.Now
 	}
-	return &autoFallback{now: now, m: map[fbKey]*fbEntry{}}
+	return &FallbackMemory{now: now, m: map[fbKey]*fbEntry{}, follow: map[fbKey]fbKey{},
+		nodes: map[fbNodeKey]*fbNode{}, episodes: map[fbKey]*fbEpisode{}, srvDead: map[fbNodeKey]time.Time{}}
+}
+
+// Link — группы followers идут через сервер, пока через сервер группа leader
+// (сервис целиком: адреса видео, выданные API через сервер, обслуживаются
+// узлами, доступными через сервер; кэш-узлы провайдера через сервер не
+// отдают ничего). Проба и возврат — по leader.
+// Возвращает true, если связь новая.
+func (a *FallbackMemory) Link(leader fbKey, followers []fbKey) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	fresh := false
+	for _, f := range followers {
+		if f != leader && a.follow[f] != leader {
+			a.follow[f] = leader
+			fresh = true
+		}
+	}
+	if fresh {
+		a.dirty()
+	}
+	return fresh
+}
+
+// followVia — причина «через сервер вслед за группой» или "" (под a.mu).
+func (a *FallbackMemory) followVia(k fbKey, now time.Time) string {
+	l, ok := a.follow[k]
+	if !ok {
+		return ""
+	}
+	// Пока у ведущей группы есть переход (в сроке, в пробе или ждёт пробы),
+	// ведомая — через сервер: вернётся напрямую, когда обход ведущей
+	// подтвердится данными (Success удалит запись).
+	if le := a.m[l]; le != nil && le.active() {
+		return fmt.Sprintf("вместе с группой %s (%s) → через сервер", l.Group, le.reason)
+	}
+	delete(a.follow, k)
+	return ""
+}
+
+// FailNode — неудача на узле: узел сразу через сервер на ступень fbTTL.
+func (a *FallbackMemory) FailNode(n fbNodeKey, kind string) fbEvent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	e := a.nodes[n]
+	if e != nil && now.Before(e.until) {
+		return fbEvent{} // уже через сервер
+	}
+	level := 0
+	if e != nil && now.Sub(e.until) < fbNodeRepeat {
+		level = min(e.level+1, len(fbTTL)-1)
+	}
+	if e == nil {
+		if len(a.nodes) >= fbMaxEntries*4 {
+			clear(a.nodes)
+		}
+		e = &fbNode{}
+		a.nodes[n] = e
+	}
+	e.level, e.reason, e.until = level, kind, now.Add(fbTTL[level])
+	return fbEvent{Activated: true, TTL: fbTTL[level], Reason: kind}
+}
+
+// NodeOK — обход на узле подтверждён данными: история узла сбрасывается
+// (следующая неудача — снова с первой ступени).
+func (a *FallbackMemory) NodeOK(n fbNodeKey) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e := a.nodes[n]; e != nil && !a.now().Before(e.until) {
+		delete(a.nodes, n)
+	}
+}
+
+// NodeVia — узел сейчас через сервер (причина) или "".
+func (a *FallbackMemory) NodeVia(n fbNodeKey) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.nodes[n]
+	if e == nil {
+		return ""
+	}
+	now := a.now()
+	if !now.Before(e.until) {
+		return ""
+	}
+	return fmt.Sprintf("узел напрямую не отдал данные (%s) → через сервер ещё %s", e.reason, e.until.Sub(now).Round(time.Second))
+}
+
+// Episode отмечает начало эпизода неудачи группы: at — когда началось
+// ожидание пользователя (SYN соединения, на котором случилась неудача;
+// нулевое — сейчас). Идущий эпизод сдвигается только на более раннее начало.
+func (a *FallbackMemory) Episode(k fbKey, kind string, at time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	if at.IsZero() || at.After(now) {
+		at = now
+	}
+	if ep := a.episodes[k]; ep != nil && !ep.done && now.Sub(ep.at) < fbEpisodeMax {
+		if at.Before(ep.at) {
+			ep.at, ep.kind = at, kind
+		}
+		return
+	}
+	if len(a.episodes) >= fbMaxEntries {
+		clear(a.episodes)
+	}
+	a.episodes[k] = &fbEpisode{at: at, kind: kind}
+}
+
+// Recovered — первые данные группы через сервер: время с начала эпизода
+// (один раз на эпизод). ok == false — эпизода нет или уже измерен.
+func (a *FallbackMemory) Recovered(k fbKey) (d time.Duration, kind string, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ep := a.episodes[k]
+	if ep == nil || ep.done {
+		return 0, "", false
+	}
+	now := a.now()
+	if now.Sub(ep.at) > fbEpisodeMax {
+		delete(a.episodes, k)
+		return 0, "", false
+	}
+	ep.done = true
+	return now.Sub(ep.at), ep.kind, true
+}
+
+// NodesActive — сколько узлов сейчас через сервер (для статистики).
+func (a *FallbackMemory) NodesActive() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now, n := a.now(), 0
+	for _, e := range a.nodes {
+		if now.Before(e.until) {
+			n++
+		}
+	}
+	return n
 }
 
 // fbEvent — что изменилось (для журнала и счётчиков).
@@ -78,7 +284,12 @@ type fbEvent struct {
 }
 
 // Fail — неудача обхода (рукопожатие, подключение, зависание после старта).
-func (a *autoFallback) Fail(k fbKey, ip, kind string) fbEvent {
+// place — где (подсеть узла: кластер кэш-узлов — одно место); distinct —
+// у группы много узлов (видео): одно больное место — дело карантина узлов
+// (приложение уйдёт на другой узел напрямую), группа — только при неудачах в
+// разных местах.
+func (a *FallbackMemory) Fail(k fbKey, place, kind string, distinct bool) fbEvent {
+	ip := place
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
@@ -98,7 +309,7 @@ func (a *autoFallback) Fail(k fbKey, ip, kind string) fbEvent {
 	for _, f := range e.fails {
 		ips[f.ip] = true
 	}
-	if len(ips) >= fbFails || len(e.fails) >= fbFailsAny {
+	if len(ips) >= fbFails || (!distinct && len(e.fails) >= fbFailsAny) {
 		kinds := map[string]bool{}
 		var list []string
 		for _, f := range e.fails {
@@ -112,14 +323,31 @@ func (a *autoFallback) Fail(k fbKey, ip, kind string) fbEvent {
 	return fbEvent{}
 }
 
-func (a *autoFallback) activate(e *fbEntry, now time.Time, reason string) fbEvent {
+func (a *FallbackMemory) activate(e *fbEntry, now time.Time, reason string) fbEvent {
 	ttl := fbTTL[e.level]
 	e.until, e.reason, e.fails = now.Add(ttl), reason, nil
+	a.dirty()
 	return fbEvent{Activated: true, TTL: ttl, Reason: reason}
 }
 
+// Weak — исход обхода без признаков DPI (не хватило времени, подделка дошла
+// до сервера, стратегии неприменимы). Сам по себе группу не переключает, но
+// если идёт проба — проба не удалась: её задача — показать, что обход
+// успевает в сроки ТЗ, иначе проба висела бы до таймаута и повторялась.
+func (a *FallbackMemory) Weak(k fbKey, kind string) fbEvent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e, ok := a.m[k]
+	if !ok || !e.probing {
+		return fbEvent{}
+	}
+	e.probing = false
+	e.level = min(e.level+1, len(fbTTL)-1)
+	return a.activate(e, a.now(), "проба обхода: "+kind)
+}
+
 // Success — обход подтверждён реальными данными (не одним ServerHello).
-func (a *autoFallback) Success(k fbKey) fbEvent {
+func (a *FallbackMemory) Success(k fbKey) fbEvent {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e, ok := a.m[k]
@@ -135,6 +363,9 @@ func (a *autoFallback) Success(k fbKey) fbEvent {
 	restored := e.active() || e.probing
 	delete(a.m, k) // и неудачи, и ступень — с чистого листа
 	if restored {
+		a.dirty()
+	}
+	if restored {
 		return fbEvent{Restored: true, Reason: e.reason}
 	}
 	return fbEvent{}
@@ -143,14 +374,19 @@ func (a *autoFallback) Success(k fbKey) fbEvent {
 // Route — решение для нового соединения группы: через сервер (и почему) или
 // обход. probe — это соединение пробует обход после срока: держать запасной
 // путь через сервер.
-func (a *autoFallback) Route(k fbKey) (viaServer string, probe bool) {
+func (a *FallbackMemory) Route(k fbKey) (viaServer string, probe bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := a.now()
 	e, ok := a.m[k]
+	if !ok || !e.active() || !now.Before(e.until) {
+		if v := a.followVia(k, now); v != "" {
+			return v, false // своя проба — когда отпустит ведущая группа
+		}
+	}
 	if !ok || !e.active() {
 		return "", false
 	}
-	now := a.now()
 	if now.Before(e.until) {
 		return fmt.Sprintf("обход в этой сети не работает (%s) → через сервер ещё %s", e.reason, e.until.Sub(now).Round(time.Second)), false
 	}
@@ -165,22 +401,31 @@ func (a *autoFallback) Route(k fbKey) (viaServer string, probe bool) {
 // решения TCP (по DNS — метка ещё может смениться по SNI). После срока —
 // нет: QUIC снова получает обычное правило (отказ → приложение идёт по TCP,
 // где проба), а TCP решит по SNI через Route.
-func (a *autoFallback) Peek(k fbKey) string {
+func (a *FallbackMemory) Peek(k fbKey) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := a.now()
 	e, ok := a.m[k]
+	if !ok || !e.active() || !now.Before(e.until) {
+		if v := a.followVia(k, now); v != "" {
+			return v
+		}
+	}
 	if !ok || !e.active() {
 		return ""
 	}
-	if now := a.now(); now.Before(e.until) {
+	if now.Before(e.until) {
 		return fmt.Sprintf("обход в этой сети не работает (%s) → через сервер ещё %s", e.reason, e.until.Sub(now).Round(time.Second))
+	}
+	if e.probing && now.Sub(e.probeAt) < fbProbeTimeout {
+		return "идёт проба обхода → пока через сервер" // первое решение (по DNS) и QUIC
 	}
 	return ""
 }
 
 // Risky — у группы недавние неудачи или проба: новому соединению с обходом
 // стоит заранее открыть запасной путь через сервер.
-func (a *autoFallback) Risky(k fbKey) bool {
+func (a *FallbackMemory) Risky(k fbKey) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e, ok := a.m[k]
@@ -192,7 +437,7 @@ func (a *autoFallback) Risky(k fbKey) bool {
 }
 
 // Active — сколько групп сейчас идёт через сервер (для статистики).
-func (a *autoFallback) Active() int {
+func (a *FallbackMemory) Active() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now, n := a.now(), 0
@@ -205,20 +450,31 @@ func (a *autoFallback) Active() int {
 }
 
 // Forget — смена сети, режима или сброс стратегий: всё заново с обхода.
-func (a *autoFallback) Forget() int {
+// Возвращает, сколько групп и узлов шло через сервер.
+func (a *FallbackMemory) Forget() (groups, nodes int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	n := 0
+	now := a.now()
 	for _, e := range a.m {
 		if e.active() {
-			n++
+			groups++
 		}
 	}
+	for _, e := range a.nodes {
+		if now.Before(e.until) {
+			nodes++
+		}
+	}
+	defer a.dirty()
 	clear(a.m)
-	return n
+	clear(a.follow)
+	clear(a.srvDead)
+	clear(a.nodes)
+	clear(a.episodes)
+	return groups, nodes
 }
 
-func (a *autoFallback) entry(k fbKey) *fbEntry {
+func (a *FallbackMemory) entry(k fbKey) *fbEntry {
 	e, ok := a.m[k]
 	if !ok {
 		if len(a.m) >= fbMaxEntries {

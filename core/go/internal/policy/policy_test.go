@@ -196,8 +196,8 @@ func TestDecideTable(t *testing.T) {
 		{ModeDirect, video, TCP, 443, OutDirect, true, QUICAllow},
 		{ModeDirect, video, UDP, 443, OutDirect, false, QUICReject},
 		{ModeDirect, ytOther, TCP, 443, OutDirect, false, QUICAllow},
-		{ModeDirect, insta, TCP, 443, OutDirect, false, QUICAllow},
-		{ModeDirect, insta, UDP, 443, OutDirect, false, QUICAllow},
+		{ModeDirect, insta, TCP, 443, OutDirect, true, QUICAllow},
+		{ModeDirect, insta, UDP, 443, OutDirect, false, QUICReject},
 		{ModeDirect, tg, TCP, 443, OutDirect, false, QUICAllow},
 		{ModeDirect, none, TCP, 443, OutDirect, false, QUICAllow},
 		// WIREGUARD
@@ -208,7 +208,8 @@ func TestDecideTable(t *testing.T) {
 		{ModeAuto, video, TCP, 443, OutDirect, true, QUICAllow},
 		{ModeAuto, video, UDP, 443, OutDirect, false, QUICReject},
 		{ModeAuto, ytOther, TCP, 443, OutWG, false, QUICAllow},
-		{ModeAuto, insta, TCP, 443, OutWG, false, QUICAllow}, // до этапа 4 Instagram в AUTO — через сервер
+		{ModeAuto, insta, TCP, 443, OutDirect, true, QUICAllow}, // ТЗ: сначала обход, при неудаче — сервер
+		{ModeAuto, insta, UDP, 443, OutDirect, false, QUICReject},
 		{ModeAuto, tg, TCP, 443, OutWG, false, QUICAllow},
 		{ModeAuto, none, TCP, 443, OutWG, false, QUICAllow},
 	}

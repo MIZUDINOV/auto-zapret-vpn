@@ -135,6 +135,9 @@ func TestDeviceEndToEnd(t *testing.T) {
 	if st := d.Status(); st.HandshakeAgeSec < 0 {
 		t.Fatalf("no handshake without app traffic: %+v", st)
 	}
+	if !d.Healthy() {
+		t.Fatal("fresh handshake → healthy")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

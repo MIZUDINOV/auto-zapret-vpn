@@ -187,7 +187,12 @@ private fun TrafficInfo(t: Traffic) {
         Text(
             buildString {
                 append("Переходов на сервер ${s.autoFallbackConns}")
+                if (s.autoSwitchN > 0) append(" (в среднем за ${s.autoSwitchMsSum / s.autoSwitchN} мс)")
+                if (s.autoNodesNow > 0) append(" · узлов через сервер ${s.autoNodesNow}")
                 if (s.autoFallbackNow > 0) append(" · сейчас через сервер групп ${s.autoFallbackNow}")
+                if (s.autoRecoverN > 0) {
+                    append(" · восстановление: в среднем ${s.autoRecoverMsSum / s.autoRecoverN} мс, худшее ${s.autoRecoverMsMax} мс")
+                }
                 if (s.autoFallbackOn > 0) append(" · уходило групп ${s.autoFallbackOn}, вернулось ${s.autoFallbackOff}")
                 if (s.keptOnNetChange > 0) append(" · без разрыва при смене сети ${s.keptOnNetChange}")
             },

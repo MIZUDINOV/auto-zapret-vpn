@@ -434,8 +434,15 @@ func (s *Store) onHard(e *entry, conn uint64, ev Event, now int64, chronic Mode,
 			s.setState(e, Suspect)
 		}
 		e.until = now + int64(p.SuspectWindow)
-		if int(e.winN) >= p.HardToQuarantine {
+		need := p.HardToQuarantine
+		if s.clusterSick(e, now) {
+			need = 1
+		}
+		if int(e.winN) >= need {
 			s.tryQuarantine(e, now, false, chronic, ch)
+			if need < p.HardToQuarantine {
+				ch.Why += " (соседи по подсети в карантине)"
+			}
 		} else {
 			ch.Why = fmt.Sprintf("%s, подозрение %d/%d", ev, e.winN, p.HardToQuarantine)
 		}
@@ -471,6 +478,34 @@ func (s *Store) onHard(e *entry, conn uint64, ev Event, now int64, chronic Mode,
 }
 
 // tryQuarantine — вход в карантин (или хронический) после проверки защит 3.3.
+// clusterSick — в подсети узла (/24, IPv6 /48) не меньше ClusterSick других
+// узлов в карантине или хронических (под s.mu).
+func (s *Store) clusterSick(e *entry, now int64) bool {
+	if s.p.ClusterSick <= 0 {
+		return false
+	}
+	bits := 24
+	if e.key.IP.Is6() && !e.key.IP.Is4In6() {
+		bits = 48
+	}
+	place, err := e.key.IP.Prefix(bits)
+	if err != nil {
+		return false
+	}
+	n := 0
+	for k, x := range s.m {
+		if x == e || x.ns != e.ns || x.until <= now || !place.Contains(k.IP) {
+			continue
+		}
+		if x.state == Quarantined || x.state == Chronic {
+			if n++; n >= s.p.ClusterSick {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Store) tryQuarantine(e *entry, now int64, fromProbation bool, chronic Mode, ch *Change) {
 	p := &s.p
 	ns := e.ns

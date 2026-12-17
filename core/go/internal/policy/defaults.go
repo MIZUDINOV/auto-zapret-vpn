@@ -12,7 +12,7 @@ var apiImgStrategies = []string{
 
 // DefaultsVersion увеличивается при каждом изменении умолчаний: приложение
 // видит, что умолчания обновились, и сливает с ними сохранённые правки.
-const DefaultsVersion = 6
+const DefaultsVersion = 8
 
 // Default — настройки по умолчанию.
 //
@@ -36,7 +36,7 @@ func Default() Config {
 						"tlsrec(sld+3)+fake(-1,tpl)",
 						"tlsrec(endhost-5)+fake(-1,tpl)",
 						"fake(s+1)+disorder(sld+2)",
-					}},
+					}, Together: []string{"api"}},
 					{ID: "api", QUIC: QUICReject, Domains: []string{
 						"youtube.com", "youtu.be", "yt.be", "youtube-nocookie.com", "youtubekids.com",
 						"youtubei.googleapis.com", "youtube.googleapis.com",
@@ -53,12 +53,17 @@ func Default() Config {
 				// Обход Instagram — этап 4 (у него свой TLS Fizz и QUIC mvfst), тогда маршрут
 				// станет bypass. Пока wg: в режиме DIRECT — напрямую (только метки),
 				// в AUTO — через сервер, а не напрямую без запасного пути.
-				ID: "instagram", Name: "Instagram", Enabled: true, Route: RouteWG,
+				// ТЗ: в «Авто» Instagram, как YouTube, сначала пробует прямой обход,
+				// при неудаче — сервер (переход незаметен приложению, AUTO→сервер);
+				// в «Обходе» — только напрямую. QUIC напрямую отклоняется, чтобы
+				// приложение шло по TCP, где работают обход и переход; через сервер
+				// QUIC разрешён.
+				ID: "instagram", Name: "Instagram", Enabled: true, Route: RouteBypass,
 				Apps: []string{"com.instagram.android", "com.instagram.lite"},
 				Groups: []Group{
-					{ID: "main", QUIC: QUICAllow, Domains: []string{"instagram.com", "cdninstagram.com"}},
-					{ID: "cdn", QUIC: QUICAllow, Domains: []string{"fbcdn.net"}},
-					{ID: "aux", QUIC: QUICAllow, Domains: []string{"facebook.com", "fbsbx.com"}},
+					{ID: "main", QUIC: QUICReject, Domains: []string{"instagram.com", "cdninstagram.com"}},
+					{ID: "cdn", QUIC: QUICReject, Domains: []string{"fbcdn.net"}},
+					{ID: "aux", QUIC: QUICReject, Domains: []string{"facebook.com", "fbsbx.com"}},
 				},
 			},
 			{

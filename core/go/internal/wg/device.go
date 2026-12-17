@@ -38,7 +38,8 @@ type Device struct {
 	closed    bool
 
 	started  time.Time
-	timing   timing         // пороги статуса — по таймерам конфига (AmneziaWG 3 их меняет)
+	timing   timing // пороги статуса — по таймерам конфига (AmneziaWG 3 их меняет)
+	health   atomic.Pointer[healthMark]
 	kickTo   netip.AddrPort // куда слать пакет-«толчок» (внутри AllowedIPs)
 	lastKick atomic.Int64   // unix-нано последнего толчка
 }
@@ -206,13 +207,63 @@ func (d *Device) endpointText() string {
 func (d *Device) Name() string { return d.name }
 
 // DialTCP открывает TCP-соединение через сервер.
+//
+// При ошибке — нулевой интерфейс, а не (*gonet.TCPConn)(nil) внутри net.Conn:
+// иначе проверка c != nil у вызывающего ложно истинна, и Close такого
+// «соединения» роняет процесс (так и было: падение ядра 2026-12-16).
 func (d *Device) DialTCP(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
-	return d.net.DialContextTCPAddrPort(ctx, dst)
+	c, err := d.net.DialContextTCPAddrPort(ctx, dst)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// HasIPv6 — у туннеля есть адрес IPv6 (иначе IPv6 через сервер не пройдёт).
+func (d *Device) HasIPv6() bool {
+	for _, a := range d.cfg.Addresses {
+		if a.Addr().Is6() {
+			return true
+		}
+	}
+	return false
+}
+
+// Healthy — сервер отвечает: рукопожатие было и не старше порога «не отвечает»,
+// или устройство только поднялось и ещё ждёт первого (кик — сразу при старте).
+//
+// Зовётся на каждое соединение и DNS-запрос режима AUTO — итог кэшируется на
+// секунду (Status читает состояние wireguard-go через IpcGet).
+func (d *Device) Healthy() bool {
+	now := time.Now().UnixNano()
+	if c := d.health.Load(); c != nil && now-c.at < int64(time.Second) {
+		return c.ok
+	}
+	ok := d.healthy()
+	d.health.Store(&healthMark{at: now, ok: ok})
+	return ok
+}
+
+type healthMark struct {
+	at int64
+	ok bool
+}
+
+func (d *Device) healthy() bool {
+	st := d.Status()
+	if st.HandshakeAgeSec < 0 {
+		return st.UpSec < int64(d.timing.connectTimeout/time.Second)
+	}
+	return st.HandshakeAgeSec <= int64(d.timing.staleAfter/time.Second)
 }
 
 // DialUDP открывает «подключённый» UDP-сокет к dst через сервер.
 func (d *Device) DialUDP(_ context.Context, dst netip.AddrPort) (net.Conn, error) {
-	return d.net.DialUDPAddrPort(netip.AddrPort{}, dst)
+	c, err := d.net.DialUDPAddrPort(netip.AddrPort{}, dst)
+	if err != nil {
+		return nil, err // нулевой интерфейс (см. DialTCP)
+	}
+	return c, nil
 }
 
 // Rebind — физическая сеть сменилась: заново узнаём адреса серверов по именам

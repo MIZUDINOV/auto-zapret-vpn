@@ -56,12 +56,19 @@ type Forwarder struct {
 	refusing atomic.Bool
 
 	via atomic.Pointer[Via]
+	// AUTO: DNS через сервер для имён, трафик к которым идёт через сервер.
+	serverVia atomic.Pointer[Via]
+	viaFor    atomic.Pointer[func(string) bool]
 }
 
 // Via — DNS через сервер (режим WIREGUARD): запросы приложений идут к Servers
 // через туннель, без DNS сети, запасных и DoH, — ни один запрос не уходит мимо
 // сервера, а подменённые провайдером ответы не ломают сайты.
 type Via struct {
+	// NoAAAA — у туннеля нет IPv6: на AAAA через сервер отвечаем пусто
+	// (NOERROR без записей), иначе приложения пойдут по IPv6, которого у
+	// сервера для них нет, и будут ждать отказа.
+	NoAAAA  bool
 	Servers []netip.AddrPort
 	DialUDP func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
 	DialTCP func(ctx context.Context, dst netip.AddrPort) (net.Conn, error)
@@ -69,6 +76,21 @@ type Via struct {
 
 // SetVia включает DNS через сервер (nil — обычный путь через DNS сети).
 func (f *Forwarder) SetVia(v *Via) { f.via.Store(v) }
+
+// SetServerVia — режим AUTO: имена, для которых viaFor(name) == true (трафик
+// к ним пойдёт через сервер), разрешаются через сервер. Иначе DNS провайдера
+// отдаёт адреса для его сети — встроенные у провайдера кэш-узлы (YouTube,
+// Facebook), которые через зарубежный сервер недоступны. Не ответил сервер —
+// обычный путь. nil — выключено.
+func (f *Forwarder) SetServerVia(v *Via, viaFor func(name string) bool) {
+	if v == nil || viaFor == nil {
+		f.serverVia.Store(nil)
+		f.viaFor.Store(nil)
+		return
+	}
+	f.viaFor.Store(&viaFor)
+	f.serverVia.Store(v)
+}
 
 func NewForwarder(d *dialer.Dialer, st *stats.Counters) *Forwarder {
 	f := &Forwarder{dial: d, st: st, names: NewNames(4096)}
@@ -136,6 +158,15 @@ func (f *Forwarder) exchange(ctx context.Context, q []byte, useVia bool) ([]byte
 	f.countType(q)
 	if v := f.via.Load(); v != nil && useVia {
 		return f.exchangeVia(ctx, v, q)
+	}
+	if sv, fn := f.serverVia.Load(), f.viaFor.Load(); useVia && sv != nil && fn != nil {
+		if name, ok := queryName(q); ok && (*fn)(name) {
+			if resp, err := f.exchangeVia(ctx, sv, q); err == nil {
+				f.st.DNSViaServer.Add(1)
+				return resp, nil
+			}
+			f.st.DNSViaServerFail.Add(1) // сервер не ответил — через DNS сети
+		}
 	}
 	ups := f.order()
 	if len(ups) == 0 {
@@ -376,6 +407,12 @@ func (f *Forwarder) prefer(up netip.AddrPort) {
 // exchangeVia — запрос через сервер: серверы DNS по очереди с подстраховкой
 // (следующий — через hedgeStep), первый ответ побеждает.
 func (f *Forwarder) exchangeVia(ctx context.Context, v *Via, q []byte) ([]byte, error) {
+	if v.NoAAAA && queryType(q) == dnsmessage.TypeAAAA {
+		if resp := emptyAnswer(q); resp != nil {
+			f.st.DNSNoAAAA.Add(1)
+			return resp, nil
+		}
+	}
 	if len(v.Servers) == 0 {
 		f.st.DNSFailures.Add(1)
 		return nil, ErrNoUpstream
@@ -599,6 +636,47 @@ func (f *Forwarder) DialTCP(ctx context.Context) (net.Conn, netip.AddrPort, erro
 }
 
 // servfail строит ответ SERVFAIL на запрос q, чтобы приложение не ждало таймаута.
+// queryType — тип первого вопроса (0 — не разобрать).
+func queryType(q []byte) dnsmessage.Type {
+	var p dnsmessage.Parser
+	if _, err := p.Start(q); err != nil {
+		return 0
+	}
+	x, err := p.Question()
+	if err != nil {
+		return 0
+	}
+	return x.Type
+}
+
+// emptyAnswer — NOERROR без записей на тот же вопрос («адресов этого типа нет»).
+func emptyAnswer(q []byte) []byte {
+	resp := servfail(q)
+	if resp == nil {
+		return nil
+	}
+	var p dnsmessage.Parser
+	h, err := p.Start(resp)
+	if err != nil {
+		return nil
+	}
+	qs, err := p.AllQuestions()
+	if err != nil {
+		return nil
+	}
+	h.RCode = dnsmessage.RCodeSuccess
+	b := dnsmessage.NewBuilder(nil, h)
+	b.StartQuestions()
+	for _, x := range qs {
+		b.Question(x)
+	}
+	out, err := b.Finish()
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
 func servfail(q []byte) []byte {
 	var p dnsmessage.Parser
 	h, err := p.Start(q)

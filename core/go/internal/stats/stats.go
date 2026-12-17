@@ -48,6 +48,9 @@ type Counters struct {
 	DNSSuspicious atomic.Int64 // ответы со служебными/частными адресами (подмена?)
 	// DNSBlockedByResolver — ответы 0.0.0.0/:: (так блокируют DNS-фильтры рекламы).
 	DNSBlockedByResolver atomic.Int64
+	DNSViaServer         atomic.Int64 // AUTO: имён, разрешённых через сервер (трафик к ним через сервер)
+	DNSViaServerFail     atomic.Int64 // из них сервер не ответил → DNS сети
+	DNSNoAAAA            atomic.Int64 // AAAA через сервер без IPv6 в туннеле → пустой ответ
 	DNSFallback          atomic.Int64 // ответил запасной DNS: серверы сети молчали
 
 	// Метки и решения (этап 2).
@@ -80,13 +83,27 @@ type Counters struct {
 	BypassFallbackGlobal atomic.Int64 // стратегии группы неприменимы → общие без подделки
 
 	// Режим AUTO: переход с обхода на сервер (WireGuard).
-	AutoFallbackConns atomic.Int64 // соединение переведено на сервер внутри себя (незаметно для приложения)
-	AutoFallbackOn    atomic.Int64 // группа перешла на сервер для новых соединений
-	AutoFallbackOff   atomic.Int64 // обход снова подтверждён → группа снова напрямую
-	AutoSpareDials    atomic.Int64 // запасных соединений через сервер открыто заранее
-	AutoSpareUsed     atomic.Int64 // из них пригодились при переходе
-	KeptOnNetChange   atomic.Int64 // соединений через сервер, переживших смену сети
-	AutoFallbackNow   atomic.Int64 // групп через сервер сейчас (показатель, обновляется при чтении)
+	AutoFallbackConns     atomic.Int64 // соединение переведено на сервер внутри себя (незаметно для приложения)
+	AutoFallbackOn        atomic.Int64 // группа перешла на сервер для новых соединений
+	AutoFallbackOff       atomic.Int64 // обход снова подтверждён → группа снова напрямую
+	AutoSpareDials        atomic.Int64 // запасных соединений через сервер открыто заранее
+	AutoSpareUsed         atomic.Int64 // из них пригодились при переходе
+	KeptOnNetChange       atomic.Int64 // соединений через сервер, переживших смену сети
+	AutoFallbackNow       atomic.Int64 // групп через сервер сейчас (показатель, обновляется при чтении)
+	AutoNodeOn            atomic.Int64 // узлов, ушедших на сервер с первой неудачи
+	AutoNodesNow          atomic.Int64 // узлов через сервер сейчас (показатель)
+	AutoSwitchN           atomic.Int64 // переходов внутри соединения с замером времени
+	AutoSwitchMsSum       atomic.Int64 // сумма времени переходов (от SYN до соединения через сервер), мс
+	AutoRecoverN          atomic.Int64 // эпизодов «неудача → первые данные через сервер»
+	AutoRecoverMsSum      atomic.Int64 // сумма времени восстановления, мс
+	AutoRecoverMsMax      atomic.Int64 // худшее время восстановления, мс
+	AutoHedgeWasted       atomic.Int64 // гонка запускала сервер, но прямой путь успел (медленная сеть)
+	AutoHedgeFalse        atomic.Int64 // сервер выиграл гонку, а прямой подключился позже (не блокировка)
+	AutoServerDeadPlaces  atomic.Int64 // мест (подсетей узлов), не отдающих данные через сервер
+	AutoServerDeadRefused atomic.Int64 // отказов на SYN к таким местам
+	AutoRedirects         atomic.Int64 // соединений к тому же имени по адресу из DNS сервера
+	AutoBypassHedged      atomic.Int64 // обход не ответил за срок AUTO → соединение через сервер, попытка в фоне
+	AutoBypassLateOK      atomic.Int64 // из них обход в фоне всё же дошёл до ответа (медленный)
 
 	// Сторож эпизодов: суд над каждым запросом (всплеском ≥1 КиБ вверх).
 	EpJudged          atomic.Int64 // эпизодов с вердиктом

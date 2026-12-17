@@ -510,6 +510,17 @@ func (e *Engine) ExcludedHost(l Label) bool {
 }
 
 // Summary — одна строка о настройках для журнала.
+// DebugFail — режим отладочной поломки обхода для метки ("" — не сломан).
+func (e *Engine) DebugFail(l Label) string {
+	if len(e.cfg.DebugFailBypass) == 0 || l.Service == "" {
+		return ""
+	}
+	if v, ok := e.cfg.DebugFailBypass[l.Service+":"+l.Group]; ok {
+		return v
+	}
+	return e.cfg.DebugFailBypass[l.Service]
+}
+
 func (e *Engine) Summary() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "режим %s (умолчания v%d)", e.cfg.Mode, e.cfg.DefaultsVersion)
@@ -540,6 +551,9 @@ func (e *Engine) Summary() string {
 	fmt.Fprintf(&b, "; стратегий обхода %d, бюджет %d мс/%d попытки", len(e.cfg.Bypass.Strategies), e.cfg.Bypass.BudgetMs, e.cfg.Bypass.MaxAttempts)
 	if e.cfg.ForceStrategy != "" {
 		fmt.Fprintf(&b, "; ПРИНУДИТЕЛЬНАЯ стратегия %s", e.cfg.ForceStrategy)
+	}
+	if len(e.cfg.DebugFailBypass) > 0 {
+		fmt.Fprintf(&b, "; ОТЛАДКА: обход сломан %v", e.cfg.DebugFailBypass)
 	}
 	return b.String()
 }

@@ -29,7 +29,6 @@ import (
 	"dev.zvpn/core/internal/policy"
 	"dev.zvpn/core/internal/relay"
 	"dev.zvpn/core/internal/sniff"
-	"dev.zvpn/core/internal/stats"
 )
 
 const (
@@ -191,8 +190,24 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 
 	label := pol.Classify(in)
 	var fc fbConn // AUTO: переход этого соединения на сервер
-	t.markViaServer(pol, &in, label, &fc, false)
+	t.markViaServer(pol, &in, label, &fc, false, dst)
 	dec := pol.Decide(in, label, policy.TCP, dst.Port())
+	var redirected net.Conn // AUTO: соединение к тому же имени по адресу из DNS сервера
+	if t.serverDeadFor(dec, label, dst) {
+		// Через сервер это место не отдаёт данные, а напрямую путь плохой.
+		// Имя известно — тот же сайт по адресу из DNS сервера; иначе RST
+		// сразу: приложение уйдёт на запасной узел, а не будет ждать.
+		if c, _, err := t.redirectViaServer(label, in.App, dst); err == nil {
+			redirected = c
+			fc.reason = "адрес DNS провайдера недоступен через сервер — другой адрес имени по DNS сервера"
+		} else {
+			st.AutoServerDeadRefused.Add(1)
+			logx.Every("srv-dead "+placeOf(dst), 10*time.Second, logx.Info,
+				"%s tcp [%s] %s: место и через сервер не отдаёт данные → RST на SYN, приложение уйдёт на другой узел", fbTag, who(label, in.App), dst)
+			r.Complete(true)
+			return
+		}
+	}
 	if d, ok := t.takeQUICReject(dst.Addr(), start); ok {
 		st.QUICFallbacks.Add(1)
 		st.QUICFallbackMsSum.Add(d.Milliseconds())
@@ -223,31 +238,25 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	defer t.nodeEnd(&nc)
 	var remote net.Conn
 	var err error
-	if dec.Bypass && out == policy.OutDirect && t.autoFB(pol) {
-		// AUTO, группа с обходом: прямое подключение — с коротким сроком; не
-		// установилось — это же соединение через сервер (приложение ещё ждёт
-		// ответа на свой SYN и разницы не увидит, кроме задержки).
-		nk := t.netKey() // неудача — этой сети, а не той, что могла смениться за 2,5 с
-		remote, err = t.dialDirectBounded(dst)
-		// Только признаки блокировки: SYN выброшен (timeout) или подложный RST
-		// (refused). «Нет маршрута» (unreachable — например, IPv6 в сети без
-		// IPv6) — не блокировка: приложение само быстро уйдёт на IPv4, и группа
-		// не должна из-за этого уходить на сервер.
-		if reason := stats.Classify(err); err != nil && (reason == "timeout" || reason == "refused") && t.ctx.Err() == nil {
-			if t.netKey() == nk {
-				t.fbFail(pol, bypass.Key{Net: nk, Service: label.Service, Group: label.Group}, dst, "подключение: "+reason)
-			}
-			if nr, werr := t.dialServerFallback(dst, nil); werr == nil {
-				st.DialError(err) // прямой путь не подключился — в статистику сети
-				remote, err, out = nr, nil, policy.OutWG
-				fc.reason = "напрямую не подключилось (" + reason + ")"
-				st.AutoFallbackConns.Add(1)
-				t.nodeEnd(&nc) // здоровье узлов — только для пути через провайдера
-				nc = nodeCtx{}
-				logx.Infof("tcp [%s] %s: напрямую не подключается (%s) за %d мс → это же соединение через сервер (AUTO)",
-					who(label, in.App), dst, reason, time.Since(start).Milliseconds())
-			}
+	if redirected != nil {
+		remote, out = redirected, policy.OutWG
+		t.nodeEnd(&nc)
+		nc = nodeCtx{}
+	} else if dec.Bypass && out == policy.OutDirect && t.autoFB(pol) {
+		// AUTO, группа с обходом: гонка прямого пути и сервера (сервер — если
+		// прямой не подключился за порог). Приложение ещё ждёт ответа на свой
+		// SYN и разницы не увидит, кроме задержки.
+		var viaSrv bool
+		remote, viaSrv, err = t.raceConnect(pol, dst, label, in.App, &fc, start)
+		if err == nil && viaSrv {
+			out = policy.OutWG
+			t.nodeEnd(&nc) // здоровье узлов — только для пути через провайдера
+			nc = nodeCtx{}
 		}
+	} else if out == policy.OutWG && fc.via != "" && t.autoFB(pol) {
+		// Через сервер по памяти переходов: короткий срок и переадресация по
+		// DNS сервера, если адрес от DNS провайдера через сервер недоступен.
+		remote, err = t.dialMemoryServer(label, in.App, dst, &fc)
 	} else {
 		remote, err = t.dial(out, dst)
 	}
@@ -349,7 +358,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	}
 	pol = t.cfg.Policy.Load() // настройки могли смениться, пока ждали первый пакет
 	label = pol.Classify(in)
-	t.markViaServer(pol, &in, label, &fc, true)
+	t.markViaServer(pol, &in, label, &fc, true, dst)
 	dec = pol.Decide(in, label, policy.TCP, dst.Port())
 	sess.setService(label)
 	// Метка из DNS при ECH-фолбэке (Chrome шлёт GREASE ECH всегда) может быть
@@ -373,7 +382,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		want := dec.Out
 		if len(serverFirst) > 0 {
 			logx.Infof("tcp [%s] %s: по SNI маршрут %s, но сервер уже ответил по пути %s — оставляем", who(label, in.App), dst, want, out)
-		} else if keep := t.rerouteToBypass(pol, dec, out, want, dst, label, in.App, &fc); keep {
+		} else if keep := t.rerouteToBypass(pol, dec, out, want, dst, label, in.App, &fc, start); keep {
 			// Прямой путь не подключился — остаёмся на уже открытом через сервер.
 		} else {
 			nr, err := fc.rerouted, error(nil)
@@ -412,10 +421,17 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		len(serverFirst) == 0 && t.cfg.Selector != nil {
 		bypassKey = bypass.Key{Net: t.netKey(), Service: label.Service, Group: label.Group}
 		autoFB := t.autoFB(pol)
-		if autoFB && spare == nil && (fc.probe || t.fb.Risky(fbKeyOf(bypassKey.Net, label))) {
-			// У группы недавние неудачи или это проба: путь через сервер —
-			// заранее, параллельно обходу, чтобы переход не ждал подключения.
-			spare = t.preDialWG(dst)
+		if autoFB && spare == nil {
+			// Запасной путь через сервер на время обхода: при неудаче переход без
+			// ожидания подключения. Стратегия группы не подтверждена, это проба
+			// или недавние неудачи — сразу; подтверждена — если обход не ответил
+			// за spareDelay (обычно ответит раньше, и запасной не откроется).
+			_, confirmed := t.cfg.Selector.Known(bypassKey)
+			after := spareDelay
+			if !confirmed || fc.probe || t.fb.Risky(fbKeyOf(bypassKey.Net, label)) {
+				after = 0
+			}
+			spare = t.preDialWG(dst, after)
 		}
 		nr, pending, info, win, ok := t.runBypass(bctx, pol, bypassKey, first, label, in.App, dst, remote, box)
 		switch {
@@ -434,9 +450,17 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 		case autoFB && bctx.Err() == nil && sess.reset.Load() == nil && t.netKey() == bypassKey.Net:
 			// AUTO: ответа сервера приложению ещё не было — то же соединение
 			// через сервер, с тем же ClientHello (first.Raw обход не трогает).
-			wc, err := t.dialServerFallback(dst, spare)
+			t0 := time.Now()
+			wc, how, err := t.dialServerFallback(dst, spare)
+			spare = nil
+			if err != nil && t.serverAddrFailed(err, bypassKey.Net) {
+				t.markServerDead(dst, "через сервер не подключается")
+				if rc, _, rerr := t.redirectViaServer(label, in.App, dst); rerr == nil {
+					wc, err, how = rc, nil, how+" → адрес имени по DNS сервера"
+				}
+			}
 			if err != nil {
-				logx.Infof("обход [%s] %s: %s, и сервер недоступен (%v) → RST приложению", who(label, in.App), dst, info, err)
+				logx.Infof("%s обход [%s] %s: %s, и сервер недоступен (%s: %v) → RST приложению", fbTag, who(label, in.App), dst, info, how, err)
 				relay.Abort(client)
 				return
 			}
@@ -446,9 +470,12 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			t.nodeEnd(&nc) // здоровье узлов — только для пути через провайдера
 			nc = nodeCtx{}
 			fc.reason = "обход " + info
+			total := time.Since(start)
 			st.AutoFallbackConns.Add(1)
-			logx.Infof("обход [%s] %s: %s → это же соединение через сервер (AUTO, приложение не заметит)",
-				who(label, in.App), dst, info)
+			st.AutoSwitchN.Add(1)
+			st.AutoSwitchMsSum.Add(total.Milliseconds())
+			logx.Infof("%s обход [%s] %s: %s → сервер за %d мс (%s) — переход за %d мс от SYN, приложению ещё ничего не отдано, TLS продолжится через сервер",
+				fbTag, who(label, in.App), dst, info, time.Since(t0).Milliseconds(), how, total.Milliseconds())
 		default:
 			why := "режим DIRECT: на сервер не переключаемся"
 			switch {
@@ -470,8 +497,8 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	switch {
 	case winner == "" && fc.reason != "":
 		bypassInfo = "переход на сервер: " + fc.reason
-	case winner == "" && out == policy.OutWG && in.ViaServer != "":
-		bypassInfo = in.ViaServer
+	case winner == "" && out == policy.OutWG && fc.via != "":
+		bypassInfo = fc.via
 	}
 
 	up, down := t.counters(out)
@@ -490,10 +517,17 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	}
 	// Хронология потока — для сервисов с обходом (диагностика старта видео).
 	var tl *flowTimeline
-	if dec.Bypass {
+	if dec.Bypass || fc.reason != "" || fc.via != "" {
 		tl = newFlowTimeline(start)
 	}
 	skipUp := len(first.Raw) // ClientHello без обхода — не запрос приложения
+	var sw *serverWatch      // AUTO: соединение через сервер к узлу видео
+	if out == policy.OutWG && multiNodeGroup(label.Group) && t.autoFB(pol) {
+		sw = &serverWatch{}
+		if tl == nil {
+			tl = newFlowTimeline(start)
+		}
+	}
 	observeUp := func(b []byte) {
 		if skipUp > 0 { // вызовы вверх идут по порядку из одной горутины
 			n := min(skipUp, len(b))
@@ -504,6 +538,9 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			return
 		}
 		now := time.Now()
+		if sw != nil {
+			sw.observeUp(len(b), now)
+		}
 		if watch != nil {
 			watch.observeUp(b, now)
 		}
@@ -511,8 +548,33 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 			tl.up(len(b), now)
 		}
 	}
+	// AUTO: первые данные через сервер после неудачи — время восстановления (ТЗ).
+	recoverOnce := out == policy.OutWG && (fc.reason != "" || fc.via != "")
+	recoverKey, recoverHow, switched := fbKeyOf(t.netKey(), label), fc.reason, fc.reason != ""
+	if !switched {
+		recoverHow = fc.via
+	}
+	var recoverDown int
 	observeDown := func(b []byte) {
 		now := time.Now()
+		if sw != nil {
+			sw.observeDown(len(b))
+		}
+		// Восстановление — по настоящим данным, а не по байтам TLS-рукопожатия.
+		if recoverOnce {
+			// Переведённое соединение: путь восстановлен, как только сервер
+			// ответил (рукопожатие TLS продолжилось). Переподключение после
+			// зависания — по настоящим данным, не по байтам рукопожатия; иначе
+			// в замер попал бы и простой соединений, открытых заранее.
+			need := recoverBytes
+			if switched {
+				need = 1
+			}
+			if recoverDown += len(b); recoverDown >= need {
+				recoverOnce = false
+				t.fbRecovered(recoverKey, dst, recoverHow, switched, start)
+			}
+		}
 		t.nodeActive(&nc, len(b), now)
 		if watch != nil {
 			watch.observeDown(b, now)
@@ -527,7 +589,7 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	if watch != nil {
 		observeEOF = func(side string) { watch.tr.EOF(side == relay.SideServer, time.Now()) }
 	}
-	if watch == nil && tl == nil {
+	if watch == nil && tl == nil && sw == nil {
 		observeUp, observeDown = nil, nil
 	}
 	// Перед закрытием сокета — последний снимок пробы пути (pathprobe.go).
@@ -535,7 +597,23 @@ func (t *Tunnel) handleTCP(r *tcp.ForwarderRequest) {
 	if watch != nil {
 		beforeClose = watch.pathProbeEnd
 	}
-	res := relay.TCP(client, remote, relay.Opts{
+	if sw != nil {
+		go t.watchServerPath(sw, relayDone, sess, label, in.App, dst)
+	}
+	relayRemote := remote
+	if winner != "" && pol.DebugFail(label) == policy.DebugFailStall {
+		// Отладка: после рукопожатия узел отдаёт немного, затем DPI «съедает»
+		// всё входящее — фильтр сокета, как настоящая блокировка: сторож видит
+		// тишину и в сокете, и в потоке к приложению.
+		c := remote
+		relayRemote = newAfterBytes(remote, debugStallBytes, func() {
+			if err := blackhole(c); err != nil {
+				logx.Warnf("ОТЛАДКА [%s] %s: фильтр сокета не поставлен: %v", who(label, in.App), dst, err)
+			}
+		})
+		logx.Infof("ОТЛАДКА [%s] %s: обход сломан (stall) — после %d КБ ответы узла отбрасываются", who(label, in.App), dst, debugStallBytes>>10)
+	}
+	res := relay.TCP(client, relayRemote, relay.Opts{
 		Flow:          &sess.flow,
 		Up:            up,
 		Down:          down,
@@ -886,6 +964,9 @@ func (t *Tunnel) udpVerdictFor(pol *policy.Engine, in policy.Input, label policy
 	if a, block := udpVerdict(pol, in, label, dec, t.wgOut() != nil); a != 0 {
 		return a, block
 	}
+	if t.serverDeadFor(dec, label, dst) {
+		return udpReject, false // через сервер узел не отдаёт — QUIC тоже не туда
+	}
 	if dec.QUIC == policy.QUICFake && dst.Port() == 443 && t.nodeIsBad(t.netKey(), dst, quicNodeID) {
 		return udpReject, false
 	}
@@ -922,7 +1003,7 @@ func (t *Tunnel) handleUDP(r *udp.ForwarderRequest) bool {
 	var nameBuf [dns.MaxNamesPerIP]string
 	in := t.dnsInput(dst, nameBuf[:0])
 	label := pol.Classify(in)
-	t.markViaServerUDP(pol, &in, label)
+	t.markViaServerUDP(pol, &in, label, dst)
 	dec := pol.Decide(in, label, policy.UDP, dst.Port())
 	if dst.Addr() != t.cfg.DNSAddr {
 		if a, block := t.udpVerdictFor(pol, in, label, dec, dst); a != 0 {
@@ -967,7 +1048,7 @@ func (t *Tunnel) handleUDP(r *udp.ForwarderRequest) bool {
 			ownerCh = nil
 			if in.App != "" {
 				label = pol.Classify(in)
-				t.markViaServerUDP(pol, &in, label)
+				t.markViaServerUDP(pol, &in, label, dst)
 				dec = pol.Decide(in, label, policy.UDP, dst.Port())
 				if a, block := t.udpVerdictFor(pol, in, label, dec, dst); a != 0 {
 					if t.policyGen.Load() == gen { // решение по актуальным настройкам
@@ -1200,6 +1281,29 @@ func (t *Tunnel) ResetServer(reason string) int {
 }
 
 func (s *session) setService(l policy.Label) {
-	id := l.Service
+	id, g := l.Service, l.Group
 	s.service.Store(&id)
+	s.group.Store(&g)
+}
+
+// ResetDirectGroups обрывает прямые соединения групп сервиса (AUTO: группы
+// ушли на сервер вместе — приложение переподключится уже через сервер).
+func (t *Tunnel) ResetDirectGroups(service string, groups []string, reason string) int {
+	t.mu.Lock()
+	var list []*session
+	for s := range t.sessions {
+		if s.viaServer.Load() {
+			continue
+		}
+		sv, g := s.service.Load(), s.group.Load()
+		if sv != nil && g != nil && *sv == service && slices.Contains(groups, *g) {
+			list = append(list, s)
+		}
+	}
+	t.mu.Unlock()
+	for _, s := range list {
+		s.reset.Store(&reason)
+		s.abort()
+	}
+	return len(list)
 }

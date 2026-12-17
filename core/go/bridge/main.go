@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -55,17 +56,18 @@ import (
 var dnsAddr = netip.MustParseAddr("10.111.222.2")
 
 var (
-	mu        sync.Mutex
-	protectFn C.zv_protect_fn
-	ownerFn   C.zv_owner_fn
-	pol       atomic.Pointer[policy.Engine]
-	selector  *bypass.Selector       // подбор и кэш стратегий; живёт дольше сеанса VPN
-	nodes     *nodehealth.Store      // здоровье узлов (этап 2); живёт дольше сеанса VPN, как selector
-	netKey    atomic.Pointer[string] // ключ текущей сети для кэша стратегий
-	jrn       *journal.Journal
-	current   *tunnel.Tunnel
-	forwarder *dns.Forwarder
-	counters  = &stats.Counters{}
+	mu          sync.Mutex
+	protectFn   C.zv_protect_fn
+	ownerFn     C.zv_owner_fn
+	pol         atomic.Pointer[policy.Engine]
+	selector    *bypass.Selector       // подбор и кэш стратегий; живёт дольше сеанса VPN
+	fallbackMem *tunnel.FallbackMemory // AUTO: память переходов на сервер (autofallback.json)
+	nodes       *nodehealth.Store      // здоровье узлов (этап 2); живёт дольше сеанса VPN, как selector
+	netKey      atomic.Pointer[string] // ключ текущей сети для кэша стратегий
+	jrn         *journal.Journal
+	current     *tunnel.Tunnel
+	forwarder   *dns.Forwarder
+	counters    = &stats.Counters{}
 
 	// WireGuard. Конфиг живёт дольше сеанса VPN (его присылает приложение),
 	// устройство — только пока работает туннель и режим требует сервер.
@@ -128,6 +130,7 @@ func zvInit(protect C.zv_protect_fn, log C.zv_log_fn, owner C.zv_owner_fn, dir *
 		files := filepath.Dir(C.GoString(dir))
 		selector = bypass.NewSelector(filepath.Join(files, "strategies.json"))
 		nodes = nodehealth.New(filepath.Join(files, "nodehealth.json"), nodehealth.DefaultParams(), nodehealth.SystemClock())
+		fallbackMem = tunnel.NewFallbackMemory(filepath.Join(files, "autofallback.json"))
 		nodesInfo = nodes.LoadInfo()
 	}
 	logx.SetSinks(jrn.Write, logcat)
@@ -220,6 +223,7 @@ func startTunnel(fd int, mtu uint32, dnsCsv, key string) error {
 		Selector: selector,
 		NetKey:   currentNetKey,
 		Nodes:    nodes,
+		Fallback: fallbackMem,
 		WG:       wgOutbound,
 	})
 	if err != nil {
@@ -254,7 +258,7 @@ func zvNetworkChanged(dnsCsv *C.char, reset C.int, key *C.char) {
 	if changed {
 		// ТЗ: при смене сети способ перепроверять — группы, ушедшие на сервер
 		// в режиме AUTO, в новой (и при возврате в старую) сети снова с обхода.
-		t.ForgetFallback("смена сети")
+		t.RecheckFallback(currentNetKey())
 	}
 	ups := dns.ParseServers(C.GoString(dnsCsv))
 	f.SetUpstreams(ups)
@@ -359,6 +363,11 @@ func zvStop() {
 	syncWG(nil, nil) // туннеля нет — устройство WireGuard не нужно
 	if selector != nil {
 		selector.Flush()
+		if fallbackMem != nil {
+			if err := fallbackMem.Flush(); err != nil {
+				logx.Warnf("AUTO: память переходов не сохранена: %v", err)
+			}
+		}
 	}
 	// Flush, а не Close: Store, как и selector, живёт дольше сеанса VPN и нужен
 	// следующему zvStart; процесс приложения завершается без отдельного вызова.
@@ -411,8 +420,15 @@ func zvConfigure(overrides *C.char, wg C.int) *C.char {
 				n := t.ResetConnections("смена настроек")
 				logx.Infof("режим или маршрут по умолчанию изменились: оборвано соединений %d", n)
 			case len(services) > 0:
+				t.ForgetFallback("смена настроек сервисов")
 				n := t.ResetServices(services, "смена настроек сервиса")
 				logx.Infof("изменились сервисы %v: оборвано их соединений %d", services, n)
+			case !maps.Equal(old.Config().DebugFailBypass, c.DebugFailBypass):
+				// Замеры A/B: память переходов и открытые соединения прошлого
+				// арма не должны влиять на следующий.
+				t.ForgetFallback("отладочная поломка обхода изменилась")
+				n := t.ResetConnections("смена отладки")
+				logx.Infof("отладка: поломка обхода %v, оборвано соединений %d", c.DebugFailBypass, n)
 			}
 		}
 	}
@@ -484,6 +500,7 @@ func syncWG(t *tunnel.Tunnel, f *dns.Forwarder) error {
 		wgErr.Store(nil)
 		if f != nil {
 			f.SetVia(nil)
+			f.SetServerVia(nil, nil)
 		}
 		if dev != nil {
 			wgDev.Store(nil)
@@ -505,7 +522,7 @@ func syncWG(t *tunnel.Tunnel, f *dns.Forwarder) error {
 			msg := err.Error()
 			wgErr.Store(&msg)
 			logx.Errorf("WireGuard: «%s» не поднят: %v — соединения через сервер не откроются", wgName, err)
-			setVia(f, mode, nil)
+			setVia(t, f, mode, nil)
 			return err
 		}
 		// Пока поднимали (DNS адреса сервера — до секунд), туннель могли остановить.
@@ -521,14 +538,20 @@ func syncWG(t *tunnel.Tunnel, f *dns.Forwarder) error {
 		wgDevGen = wgGen
 		dev = d
 	}
-	setVia(f, mode, dev)
+	setVia(t, f, mode, dev)
 	return nil
 }
 
 // setVia — DNS приложений в режиме WIREGUARD идёт только через сервер. Если
 // устройства нет (не поднялось), запросы сразу получают отказ, а не уходят
 // провайдеру: иначе DNS утекал бы мимо сервера. В AUTO DNS — как в обходе.
-func setVia(f *dns.Forwarder, mode policy.Mode, dev *wg.Device) {
+func setVia(t *tunnel.Tunnel, f *dns.Forwarder, mode policy.Mode, dev *wg.Device) {
+	// AUTO: имена, трафик к которым идёт через сервер, — и DNS через сервер.
+	if mode == policy.ModeAuto && dev != nil && t != nil {
+		f.SetServerVia(&dns.Via{NoAAAA: !dev.HasIPv6(), Servers: wgDNS(wgConf), DialUDP: dev.DialUDP, DialTCP: dev.DialTCP}, t.ServerRoutedName)
+	} else {
+		f.SetServerVia(nil, nil)
+	}
 	switch {
 	case mode != policy.ModeWireGuard:
 		f.SetVia(nil)
@@ -536,7 +559,7 @@ func setVia(f *dns.Forwarder, mode policy.Mode, dev *wg.Device) {
 		down := func(context.Context, netip.AddrPort) (net.Conn, error) { return nil, errWGDown }
 		f.SetVia(&dns.Via{Servers: wgDNS(wgConf), DialUDP: down, DialTCP: down})
 	default:
-		f.SetVia(&dns.Via{Servers: wgDNS(wgConf), DialUDP: dev.DialUDP, DialTCP: dev.DialTCP})
+		f.SetVia(&dns.Via{NoAAAA: !dev.HasIPv6(), Servers: wgDNS(wgConf), DialUDP: dev.DialUDP, DialTCP: dev.DialTCP})
 	}
 }
 

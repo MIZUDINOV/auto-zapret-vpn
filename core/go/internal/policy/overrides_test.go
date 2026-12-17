@@ -156,3 +156,25 @@ func TestChanges(t *testing.T) {
 		t.Fatal("default route change must reset all")
 	}
 }
+
+func TestDebugFailBypass(t *testing.T) {
+	c, warn, err := Load([]byte(`{"debug":{"failBypass":{"youtube:video":"stall","youtube":"connect","instagram":"bogus"}}}`), false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warn) != 1 || c.DebugFailBypass["youtube:video"] != "stall" || c.DebugFailBypass["youtube"] != "connect" {
+		t.Fatalf("config %v warn %v", c.DebugFailBypass, warn)
+	}
+	e, _ := New(c)
+	video := e.Classify(Input{SNI: "rr1---sn-x.googlevideo.com"})
+	api := e.Classify(Input{SNI: "youtubei.googleapis.com"})
+	if e.DebugFail(video) != "stall" || e.DebugFail(api) != "connect" || e.DebugFail(Label{}) != "" {
+		t.Fatalf("video %q api %q", e.DebugFail(video), e.DebugFail(api))
+	}
+	if !strings.Contains(e.Summary(), "ОТЛАДКА") {
+		t.Fatal("debug failure must be visible in the settings summary")
+	}
+	if c.JSON() != nil && strings.Contains(string(c.JSON()), "failBypass") {
+		t.Fatal("debug settings must not be saved")
+	}
+}

@@ -136,21 +136,108 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 	}
 
 	start := time.Now()
-	res, err := bypass.Establish(ctx, bypass.Params{
-		First: first.Raw,
-		Hello: first.Hello,
-		Conn:  remote,
-		Redial: func(ctx context.Context) (net.Conn, error) {
-			c, err := t.cfg.Dialer.DialTCP(ctx, dst)
-			if err == nil {
-				box.Store(c) // чтобы сброс сессии оборвал и это соединение
+	full := time.Duration(cfg.Bypass.BudgetMs) * time.Millisecond
+	// Отладка (замеры перехода): DPI «съедает» всё от узла — входящие пакеты
+	// сокетов обхода отбрасываются фильтром, попытки кончаются настоящими
+	// исходами (нет подтверждения / нет ответа), как при блокировке.
+	debugDrop := pol.DebugFail(label) == policy.DebugFailHandshake
+	if debugDrop {
+		if err := blackhole(remote); err != nil {
+			logx.Warnf("ОТЛАДКА [%s] %s: фильтр сокета не поставлен: %v", who(label, app), dst, err)
+		} else {
+			logx.Infof("ОТЛАДКА [%s] %s: обход сломан (handshake) — ответы узла отбрасываются", who(label, app), dst)
+		}
+	}
+	run := bypassRun{t: t, pol: pol, key: key, first: first, label: label, app: app, dst: dst, cands: cands,
+		maxAttempts: maxAttempts, debugDrop: debugDrop, start: start}
+	if !t.autoFB(pol) {
+		res, err := run.establish(ctx, remote, full, box)
+		return run.finish(res, err, ctx.Err() == nil, false)
+	}
+	// AUTO: попытка обхода идёт с полным бюджетом, но приложение ждёт её не
+	// дольше autoBypassBudget — дальше то же соединение уходит через сервер
+	// (запасной путь уже открыт), а попытка доигрывается в фоне до вердикта:
+	// подбор стратегий и память неудач учатся, пользователь не ждёт. Свой
+	// ящик соединений: сессия после перехода держит соединение через сервер.
+	ectx, cancel := context.WithTimeout(t.ctx, full)
+	var bg connBox
+	type done struct {
+		res bypass.Result
+		err error
+	}
+	ch := make(chan done, 1)
+	go func() {
+		defer logx.Recover("обход в фоне " + dst.String())
+		res, err := run.establish(ectx, remote, full, &bg)
+		ch <- done{res, err}
+	}()
+	hedge := time.NewTimer(autoBypassBudget)
+	defer hedge.Stop()
+	select {
+	case d := <-ch:
+		cancel()
+		return run.finish(d.res, d.err, ctx.Err() == nil, false)
+	case <-ctx.Done(): // сессию сбросили до перехода — обход больше не нужен
+		cancel()
+		d := <-ch
+		run.finish(d.res, d.err, false, false)
+		return nil, nil, "сессия сброшена во время обхода", "", false
+	case <-hedge.C:
+		t.cfg.Stats.AutoBypassHedged.Add(1)
+		go func() {
+			defer logx.Recover("обход в фоне " + dst.String())
+			defer cancel()
+			d := <-ch
+			// Вывод о стратегии — если туннель жив (срок попытки истекает сам,
+			// это не сброс); сеть проверяет finish.
+			if c, _, _, _, ok := run.finish(d.res, d.err, t.ctx.Err() == nil, true); ok {
+				abort(c) // соединение уже обслужено сервером — прямое не нужно
 			}
-			return c, err
-		},
+		}()
+		return nil, nil, fmt.Sprintf("не ответил за %d мс (попытка доигрывается в фоне)", autoBypassBudget.Milliseconds()), "", false
+	}
+}
+
+// bypassRun — одна попытка обхода для соединения (параметры для establish и
+// итога finish; в AUTO итог может подводиться в фоне после перехода).
+type bypassRun struct {
+	t           *Tunnel
+	pol         *policy.Engine
+	key         bypass.Key
+	first       sniff.First
+	label       policy.Label
+	app         string
+	dst         netip.AddrPort
+	cands       []desync.Strategy
+	maxAttempts int
+	debugDrop   bool
+	start       time.Time
+}
+
+// establish — попытки стратегиями (и общими без подделки, если свои неприменимы).
+func (r *bypassRun) establish(ctx context.Context, remote net.Conn, budget time.Duration, box *connBox) (bypass.Result, error) {
+	t, dst, key, pol := r.t, r.dst, r.key, r.pol
+	cfg := pol.Config()
+	st := t.cfg.Stats
+	redial := func(ctx context.Context) (net.Conn, error) {
+		c, err := t.cfg.Dialer.DialTCP(ctx, dst)
+		if err == nil {
+			box.Store(c) // чтобы сброс оборвал и это соединение
+			if r.debugDrop {
+				blackhole(c)
+			}
+		}
+		return c, err
+	}
+	res, err := bypass.Establish(ctx, bypass.Params{
+		First:       r.first.Raw,
+		Hello:       r.first.Hello,
+		Conn:        remote,
+		Redial:      redial,
 		Hops:        func(ctx context.Context) int { return t.hops(ctx, key.Net, dst) },
-		Candidates:  cands,
-		Budget:      time.Duration(cfg.Bypass.BudgetMs) * time.Millisecond,
-		MaxAttempts: maxAttempts,
+		Candidates:  r.cands,
+		Budget:      budget,
+		MaxAttempts: r.maxAttempts,
 	})
 	// Все проверенные кандидаты неприменимы (обычно — число хопов до узла не
 	// замерить, а подделке оно нужно, или единственная проверенная — с
@@ -158,30 +245,24 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 	// оставшееся время. Только для групп с общим списком — это их же
 	// стратегии, исходы идут в подбор как обычно. Группе со своим списком
 	// (видео) запасной заход вернул бы приёмы, показывающие DPI имя, — там RST.
-	if err != nil && ctx.Err() == nil && cfg.ForceStrategy == "" && !pol.OwnStrategies(label) && allNotApplicable(res.Attempts) {
+	if err != nil && ctx.Err() == nil && cfg.ForceStrategy == "" && !pol.OwnStrategies(r.label) && allNotApplicable(res.Attempts) {
 		var fb []desync.Strategy
 		for _, s := range t.strategiesFor(pol, policy.Label{}) {
-			if !s.HasFake() && !slices.ContainsFunc(cands, func(c desync.Strategy) bool { return c.ID == s.ID }) {
+			if !s.HasFake() && !slices.ContainsFunc(r.cands, func(c desync.Strategy) bool { return c.ID == s.ID }) {
 				fb = append(fb, s)
 			}
 		}
 		fb = t.orderForNode(key.Net, dst, fb)
-		left := time.Duration(cfg.Bypass.BudgetMs)*time.Millisecond - time.Since(start)
+		left := budget - time.Since(r.start)
 		if len(fb) > 0 && left > 500*time.Millisecond {
 			st.BypassFallbackGlobal.Add(1)
 			logx.Every("bypass-fallback "+key.Service+"·"+key.Group, time.Minute, logx.Info,
 				"обход [%s] %s: проверенные стратегии неприменимы (%s) → одна попытка общими без подделки",
-				who(label, app), dst, describeAttempts(res.Attempts))
+				who(r.label, r.app), dst, describeAttempts(res.Attempts))
 			res2, err2 := bypass.Establish(ctx, bypass.Params{
-				First: first.Raw, Hello: first.Hello,
-				Conn: res.Conn, // нетронутое соединение первой попытки (nil — переподключится)
-				Redial: func(ctx context.Context) (net.Conn, error) {
-					c, err := t.cfg.Dialer.DialTCP(ctx, dst)
-					if err == nil {
-						box.Store(c)
-					}
-					return c, err
-				},
+				First: r.first.Raw, Hello: r.first.Hello,
+				Conn:        res.Conn, // нетронутое соединение первой попытки (nil — переподключится)
+				Redial:      redial,
 				Candidates:  fb,
 				Budget:      left,
 				MaxAttempts: 1,
@@ -190,10 +271,20 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 			res, err = res2, err2
 		}
 	}
-	took := time.Since(start)
+	return res, err
+}
+
+// finish — итог попыток: статистика, подбор, память неудач AUTO, журнал.
+// alive — выводы о стратегиях можно делать (сессию не сбросили); late —
+// итог подводится в фоне, соединение уже ушло через сервер (AUTO).
+func (r *bypassRun) finish(res bypass.Result, err error, alive, late bool) (conn net.Conn, pending []byte, info, winner string, ok bool) {
+	t, key, dst, pol := r.t, r.key, r.dst, r.pol
+	st := t.cfg.Stats
+	sel := t.cfg.Selector
+	took := time.Since(r.start)
 	// Выводы о стратегиях — только если за время попыток не сменилась сеть
 	// и сессию не сбросили.
-	report := ctx.Err() == nil && t.netKey() == key.Net
+	report := alive && t.netKey() == key.Net
 
 	tried := 0
 	for _, a := range res.Attempts {
@@ -220,16 +311,41 @@ func (t *Tunnel) runBypass(ctx context.Context, pol *policy.Engine, key bypass.K
 		st.BypassReplays.Add(int64(tried - 1))
 	}
 	summary := describeAttempts(res.Attempts)
-	who := who(label, app)
+	who := who(r.label, r.app)
 	if err != nil {
 		st.BypassFailed.Add(1)
 		if res.Conn != nil {
 			abort(res.Conn) // нетронутое соединение (все стратегии неприменимы)
 		}
-		if report && tried > 0 {
-			t.fbFail(pol, key, dst, "рукопожатие") // AUTO: память неудач группы
+		// AUTO: в память неудач — только признаки DPI. Нехватка бюджета,
+		// локальное ожидание и «подделка дошла до сервера» (наша ошибка в числе
+		// хопов — замер уже сброшен, следующее соединение пройдёт) о блокировке
+		// ничего не говорят: это соединение всё равно уйдёт через сервер, но
+		// узел и группа — нет.
+		if report {
+			if slices.ContainsFunc(res.Attempts, func(a bypass.Attempt) bool { return dpiFailure(a.Outcome) }) {
+				t.fbFail(pol, key, dst, "рукопожатие")
+			} else {
+				t.fbWeak(pol, key, "обход не дошёл до ответа: "+summary)
+			}
+		}
+		if late {
+			logx.Infof("%s обход [%s] %s: в фоне — не удался за %d мс: %s", fbTag, who, dst, took.Milliseconds(), summary)
 		}
 		return nil, nil, fmt.Sprintf("не удался за %d мс: %s", took.Milliseconds(), summary), "", false
+	}
+	if late {
+		// Обход дошёл до ServerHello, но позже, чем приложение могло ждать:
+		// стратегия рабочая (подбор её запомнил), однако для сроков ТЗ медленно
+		// — в память неудач как «медленный обход»: после повторов в разных
+		// местах группа пойдёт через сервер, проба по сроку перепроверит.
+		st.AutoBypassLateOK.Add(1)
+		if report {
+			t.fbFail(pol, key, dst, fmt.Sprintf("обход медленный (%d мс)", took.Milliseconds()))
+		}
+		logx.Infof("%s обход [%s] %s: в фоне дошёл до ответа за %d мс (%s) — стратегия рабочая, но медленнее %d мс; соединение уже обслужил сервер",
+			fbTag, who, dst, took.Milliseconds(), res.Winner, autoBypassBudget.Milliseconds())
+		return res.Conn, nil, "", "", true
 	}
 	st.BypassOK.Add(1)
 	plan := ""
@@ -618,15 +734,16 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 		w.confirmed.Store(true)
 		t.confirm(w.key, w.id)
 		t.markNodeGood(w.key.Net, w.dst, w.id)
+		t.fb.NodeOK(nodeKeyOf(w.key.Net, w.dst)) // узел снова отдаёт данные напрямую — ступень с нуля
 	}
-	kill := func(kind deathKind, detail string) {
+	kill := func(kind deathKind, detail string, since time.Duration) {
 		if w.judged.Swap(true) {
 			return
 		}
 		w.stalled.Store(true)
 		reason := fmt.Sprintf("обход %s: %s", w.id, kind)
 		sess.reset.Store(&reason)
-		t.bypassDead(w, kind, detail)
+		t.bypassDead(w, kind, detail, since)
 		w.pathProbeEnd() // идущая проба пути — последний снимок до обрыва
 		sess.abort()
 	}
@@ -762,7 +879,7 @@ func (t *Tunnel) watchBypass(w *bypassWatch, done <-chan struct{}, sess *session
 			if ev, ok := nodeEvent(v.Kind, v.Late, false); ok && w.node != nil {
 				t.nodeReport(w.node, ev, v.Detail)
 			}
-			kill(deathOf(v.Kind), v.Detail)
+			kill(deathOf(v.Kind), v.Detail, v.Since)
 			return
 		case actShadow:
 			if !hdrShadow && !v.Spared { // пощажённый Onesie — свои счётчики (OnesieSpare*)
@@ -1052,7 +1169,7 @@ func (t *Tunnel) afterBypass(w *bypassWatch, res relay.Result, sess *session, to
 	if v.Act != actKill || w.judged.Swap(true) {
 		return
 	}
-	t.bypassDead(w, deathOf(v.Kind), fmt.Sprintf("сервер оборвал через %s %s", took.Round(100*time.Millisecond), v.Detail))
+	t.bypassDead(w, deathOf(v.Kind), fmt.Sprintf("сервер оборвал через %s %s", took.Round(100*time.Millisecond), v.Detail), v.Since)
 }
 
 // bypassDead учитывает смерть соединения после рукопожатия. D1/D2 («ответа
@@ -1060,7 +1177,18 @@ func (t *Tunnel) afterBypass(w *bypassWatch, res relay.Result, sess *session, to
 // (иначе следующее соединение к узлу начнёт с менее проверенной и с двумя
 // попытками). D3 (встал посреди записи) может зависеть от стратегии: она
 // откладывается на узле и идёт в подбор группы (с весом, см. Selector).
-func (t *Tunnel) bypassDead(w *bypassWatch, kind deathKind, detail string) {
+// dpiFailure — исход попытки, говорящий о блокировке (для памяти AUTO).
+func dpiFailure(o bypass.Outcome) bool {
+	switch o {
+	case bypass.FailUnacked, bypass.FailTimeout, bypass.FailRST, bypass.FailAlert, bypass.FailBadHello, bypass.SuspectBan:
+		return true
+	}
+	return false
+}
+
+// since — сколько прошло от запроса, оставшегося без ответа, до вердикта:
+// ожидание пользователя началось с запроса, а не с вердикта сторожа.
+func (t *Tunnel) bypassDead(w *bypassWatch, kind deathKind, detail string, since time.Duration) {
 	st := t.cfg.Stats
 	st.BypassDead.Add(1)
 	t.noteDeath(w.key.Net, w.dst)
@@ -1086,7 +1214,13 @@ func (t *Tunnel) bypassDead(w *bypassWatch, kind deathKind, detail string) {
 	// AUTO: зависание — в память неудач группы (до обрыва соединения сторожем:
 	// переподключение приложения уже увидит переход на сервер).
 	if t.netKey() == w.key.Net {
-		t.fbFail(t.cfg.Policy.Load(), w.key, w.dst, fmt.Sprint("зависание ", kind))
+		pol := t.cfg.Policy.Load()
+		if pol.Config().Mode == policy.ModeAuto {
+			// Ожидание пользователя — с момента зависания; закончится первыми
+			// данными переподключения через сервер.
+			t.fb.Episode(fbKey{Net: w.key.Net, Service: w.key.Service, Group: w.key.Group}, fmt.Sprint("зависание ", kind), time.Now().Add(-since))
+		}
+		t.fbFail(pol, w.key, w.dst, fmt.Sprint("зависание ", kind))
 	}
 }
 

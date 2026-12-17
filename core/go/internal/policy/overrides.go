@@ -17,6 +17,18 @@ type Overrides struct {
 	Services        map[string]ServiceOverride `json:"services,omitempty"`
 	Custom          []Service                  `json:"custom,omitempty"` // сервисы, добавленные пользователем
 	Bypass          *BypassOverride            `json:"bypass,omitempty"`
+	// Debug — отладка и замеры (только в памяти, через отладочный приёмник).
+	Debug *DebugOverride `json:"debug,omitempty"`
+}
+
+// DebugOverride — отладочные правки.
+type DebugOverride struct {
+	// FailBypass — искусственно сломать обход группы для замеров перехода на
+	// сервер (ТЗ: «неудачный обход — проверить переход на WireGuard и время
+	// восстановления»): «сервис» или «сервис:группа» → connect (прямое
+	// подключение не устанавливается), handshake (обход не проходит
+	// рукопожатие), stall (после рукопожатия узел отдаёт 48 КБ и замолкает).
+	FailBypass map[string]string `json:"failBypass,omitempty"`
 }
 
 // ServiceOverride — правка сервиса из умолчаний.
@@ -193,6 +205,18 @@ func Merge(def Config, o Overrides) (Config, []string) {
 			b.Watch.apply(&c.Bypass.Watch)
 		}
 	}
+	if d := o.Debug; d != nil && len(d.FailBypass) > 0 {
+		c.DebugFailBypass = map[string]string{}
+		for k, v := range d.FailBypass {
+			switch v {
+			case DebugFailConnect, DebugFailHandshake, DebugFailStall:
+				c.DebugFailBypass[k] = v
+			case "", "off":
+			default:
+				warn = append(warn, fmt.Sprintf("debug.failBypass[%s]=%q пропущено: бывает connect, handshake, stall, off", k, v))
+			}
+		}
+	}
 	return c, warn
 }
 
@@ -208,6 +232,7 @@ func clone(c Config) Config {
 		for j, g := range s.Groups {
 			g.Domains = slices.Clone(g.Domains)
 			g.Strategies = slices.Clone(g.Strategies)
+			g.Together = slices.Clone(g.Together)
 			groups[j] = g
 		}
 		s.Groups = groups

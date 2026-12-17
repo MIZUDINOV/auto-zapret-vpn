@@ -2,8 +2,10 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -66,5 +68,43 @@ func TestLookupIPNoUpstreams(t *testing.T) {
 	f, _ := newForwarder()
 	if _, err := f.LookupIP(context.Background(), "vpn.example.com"); err == nil {
 		t.Fatal("expected error without DNS servers")
+	}
+}
+
+// AUTO: через сервер — только имена, трафик к которым идёт через сервер;
+// сервер не ответил — DNS сети.
+func TestServerViaPerName(t *testing.T) {
+	f, _ := newForwarder()
+	network := fakeServer(t)
+	f.SetUpstreams([]netip.AddrPort{network})
+	inTunnel := fakeServer(t)
+	var viaDials int
+	up := true
+	f.SetServerVia(&Via{
+		Servers: []netip.AddrPort{netip.MustParseAddrPort("10.9.0.1:53")},
+		DialUDP: func(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+			viaDials++
+			if !up {
+				return nil, errors.New("wg down")
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, "udp", inTunnel.String())
+		},
+	}, func(name string) bool { return strings.HasSuffix(name, "instagram.com") })
+	ctx := context.Background()
+	if _, err := f.Exchange(ctx, query(t, "www.youtube.com.")); err != nil || viaDials != 0 {
+		t.Fatalf("direct name must use network DNS: %v dials %d", err, viaDials)
+	}
+	if _, err := f.Exchange(ctx, query(t, "b.i.instagram.com.")); err != nil || viaDials != 1 {
+		t.Fatalf("server-routed name must use server DNS: %v dials %d", err, viaDials)
+	}
+	up = false
+	if _, err := f.Exchange(ctx, query(t, "i.instagram.com.")); err != nil {
+		t.Fatalf("server DNS down → network DNS: %v", err)
+	}
+	f.SetServerVia(nil, nil)
+	before := viaDials
+	if _, err := f.Exchange(ctx, query(t, "www.instagram.com.")); err != nil || viaDials != before {
+		t.Fatal("after SetServerVia(nil) — network DNS")
 	}
 }

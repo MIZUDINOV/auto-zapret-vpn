@@ -57,6 +57,11 @@ type Group struct {
 	// пусто — общий Bypass.Strategies. Для видео — только «безопасные» приёмы:
 	// неудачная попытка не должна показывать DPI настоящее имя.
 	Strategies []string `json:"strategies,omitempty"`
+	// Together — группы того же сервиса, которые в режиме AUTO идут через
+	// сервер вместе с этой: их ответы привязаны к адресу клиента (API YouTube
+	// выдаёт ссылки на видео под адрес, с которого спрашивали, — через сервер
+	// кэш-узлы провайдера не отдают ничего).
+	Together []string `json:"together,omitempty"`
 }
 
 // Service — сервис из списка ТЗ («серверы, ключи, список сервисов и параметры
@@ -235,7 +240,17 @@ type Config struct {
 	// ForceStrategy — отладка: одна стратегия для всех соединений с обходом.
 	// Только в памяти, в JSON не сохраняется.
 	ForceStrategy string `json:"-"`
+	// DebugFailBypass — отладка: сломать обход групп («сервис[:группа]» →
+	// DebugFail*). Только в памяти, в JSON не сохраняется.
+	DebugFailBypass map[string]string `json:"-"`
 }
+
+// Режимы отладочной поломки обхода (Overrides.Debug.FailBypass).
+const (
+	DebugFailConnect   = "connect"
+	DebugFailHandshake = "handshake"
+	DebugFailStall     = "stall"
+)
 
 func (c Config) JSON() []byte {
 	b, _ := json.MarshalIndent(c, "", "  ")

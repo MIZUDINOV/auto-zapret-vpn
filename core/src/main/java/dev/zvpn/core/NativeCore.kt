@@ -52,6 +52,15 @@ data class CoreStats(
     val keptOnNetChange: Long = 0,
     /** AUTO: групп сервисов через сервер сейчас. */
     val autoFallbackNow: Long = 0,
+    /** AUTO: узлов через сервер сейчас (с первой неудачи на узле). */
+    val autoNodesNow: Long = 0,
+    /** AUTO: переходов внутри соединения с замером и сумма их времени от SYN, мс. */
+    val autoSwitchN: Long = 0,
+    val autoSwitchMsSum: Long = 0,
+    /** AUTO: эпизодов «неудача → первые данные через сервер», сумма и худшее время, мс. */
+    val autoRecoverN: Long = 0,
+    val autoRecoverMsSum: Long = 0,
+    val autoRecoverMsMax: Long = 0,
 ) {
     val dialErrors: Long get() = dialTimeout + dialRefused + dialUnreachable + dialProtect + dialOther
 
@@ -74,6 +83,8 @@ data class CoreStats(
                 autoFallbackConns = l("autoFallbackConns"),
                 autoFallbackOn = l("autoFallbackOn"), autoFallbackOff = l("autoFallbackOff"),
                 keptOnNetChange = l("keptOnNetChange"), autoFallbackNow = l("autoFallbackNow"),
+                autoNodesNow = l("autoNodesNow"), autoSwitchN = l("autoSwitchN"), autoSwitchMsSum = l("autoSwitchMsSum"),
+                autoRecoverN = l("autoRecoverN"), autoRecoverMsSum = l("autoRecoverMsSum"), autoRecoverMsMax = l("autoRecoverMsMax"),
             )
         }
     }

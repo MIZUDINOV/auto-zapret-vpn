@@ -144,11 +144,17 @@ type Key struct {
 // заменяются значениями DefaultParams.
 type Params struct {
 	// 3.2 уровни и сроки
-	HardToQuarantine int              // жёстких смертей с разных соединений в окне для карантина (1..4)
-	SuspectWindow    time.Duration    // окно подозрения
-	QTTL             [4]time.Duration // срок карантина по qStreak
-	QStreakReset     time.Duration    // qStreak сбрасывается после стольких без карантина
-	ProbationTTL     time.Duration    // испытание после карантина
+	HardToQuarantine int // жёстких смертей с разных соединений в окне для карантина (1..4)
+	// ClusterSick — в той же подсети (/24, IPv6 /48) уже столько узлов в
+	// карантине: для соседа хватит одной жёсткой смерти. Кластер кэш-узлов
+	// провайдера (8 адресов одной /24) болеет целиком — иначе плеер теряет по
+	// две смерти на каждом адресе, прежде чем уйти на живые узлы. 0 — по
+	// умолчанию, меньше 0 — выключено.
+	ClusterSick   int
+	SuspectWindow time.Duration    // окно подозрения
+	QTTL          [4]time.Duration // срок карантина по qStreak
+	QStreakReset  time.Duration    // qStreak сбрасывается после стольких без карантина
+	ProbationTTL  time.Duration    // испытание после карантина
 
 	ChronicQuarantines int              // карантинов за ChronicWindow для хронического
 	ChronicWindow      time.Duration    // окно подсчёта карантинов
@@ -193,6 +199,7 @@ type Params struct {
 func DefaultParams() Params {
 	return Params{
 		HardToQuarantine: 2,
+		ClusterSick:      2,
 		SuspectWindow:    30 * time.Second,
 		QTTL:             [4]time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second, 240 * time.Second},
 		QStreakReset:     30 * time.Minute,
@@ -255,6 +262,10 @@ func (p Params) normalize() Params {
 		}
 	}
 	num(&p.HardToQuarantine, d.HardToQuarantine, 1, 4)
+	if p.ClusterSick == 0 {
+		p.ClusterSick = d.ClusterSick
+	}
+	p.ClusterSick = min(p.ClusterSick, 8)
 	dur(&p.SuspectWindow, d.SuspectWindow)
 	for i := range p.QTTL {
 		dur(&p.QTTL[i], d.QTTL[i])

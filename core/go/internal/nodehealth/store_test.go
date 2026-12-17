@@ -536,7 +536,8 @@ func TestParseMode(t *testing.T) {
 }
 
 func TestCapsRefusingAndChronic(t *testing.T) {
-	s, clk := newStore(t, func(p *Params) { p.QTTL[0] = time.Hour })
+	// Узлы одной /24: правило кластера здесь не проверяется (лимиты — по узлам).
+	s, clk := newStore(t, func(p *Params) { p.QTTL[0] = time.Hour; p.ClusterSick = -1 })
 	helper := keyOf(50)
 	for i := 1; i <= 7; i++ {
 		served(s, helper, 1) // данные в сети: предохранитель не срабатывает
@@ -1164,5 +1165,48 @@ func TestNextConn(t *testing.T) {
 			}
 			seen[c] = true
 		}
+	}
+}
+
+// Кластер кэш-узлов (одна /24): когда двое соседей в карантине, третьему
+// хватает одной жёсткой смерти; узлу из другой подсети — по-прежнему двух.
+func TestClusterSickQuarantinesNeighbourFast(t *testing.T) {
+	s, clk := newStore(t, nil)
+	conn := uint64(1)
+	quarantine := func(i int) {
+		k := keyOf(i)
+		s.Seen(k, videoHost(i), conn)
+		hard(s, k, conn)
+		conn++
+		clk.Add(time.Second)
+		if c := hard(s, k, conn); c.To != Quarantined {
+			t.Fatalf("node %d: %+v", i, c)
+		}
+		conn++
+	}
+	quarantine(1)
+	quarantine(2)
+	k3 := keyOf(3)
+	s.Seen(k3, videoHost(3), conn)
+	if c := hard(s, k3, conn); c.To != Quarantined || !strings.Contains(c.Why, "соседи по подсети") {
+		t.Fatalf("neighbour in a sick cluster → quarantine on first death: %+v", c)
+	}
+	conn++
+	other := Key{Net: tNet, IP: netip.MustParseAddr("142.250.1.1")}
+	s.Seen(other, "rr1---sn-other.googlevideo.com", conn)
+	if c := hard(s, other, conn); c.To != Suspect {
+		t.Fatalf("other subnet keeps the 2-death rule: %+v", c)
+	}
+	// Выключено — правило не действует.
+	s2, clk2 := newStore(t, func(p *Params) { p.ClusterSick = -1 })
+	_ = clk2
+	for i := 1; i <= 2; i++ {
+		k := keyOf(i)
+		s2.Seen(k, videoHost(i), uint64(10*i))
+		hard(s2, k, uint64(10*i))
+		hard(s2, k, uint64(10*i+1))
+	}
+	if c := hard(s2, keyOf(3), 99); c.To != Suspect {
+		t.Fatalf("ClusterSick<0 (выкл.): %+v", c)
 	}
 }

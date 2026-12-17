@@ -4,6 +4,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -60,7 +61,7 @@ func fbTunnel(t *testing.T, mode policy.Mode, wg Outbound) *Tunnel {
 		cfg: Config{Stats: &stats.Counters{}, Policy: &pol, NetKey: func() string { return "wifi:test" },
 			WG: func() Outbound { return wg }},
 		ctx: context.Background(), sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{},
-		fb: newAutoFallback(nil),
+		fb: newFallbackMemory(nil),
 	}
 	if wg == nil {
 		tn.cfg.WG = nil
@@ -95,18 +96,18 @@ func TestWGSpare(t *testing.T) {
 	tn := fbTunnel(t, policy.ModeAuto, loopOutbound{ln.Addr().String()})
 	dst := netip.MustParseAddrPort("142.250.1.1:443")
 
-	sp := tn.preDialWG(dst)
-	c := sp.take(time.Second)
+	sp := tn.preDialWG(dst, 0)
+	c, _ := sp.take(time.Second)
 	if c == nil {
 		t.Fatal("pre-dialed spare not delivered")
 	}
 	c.Close()
 	<-accepted
-	if sp.take(time.Second) != nil {
+	if c2, _ := sp.take(time.Second); c2 != nil {
 		t.Fatal("spare can be taken once")
 	}
 
-	sp = tn.preDialWG(dst)
+	sp = tn.preDialWG(dst, 0)
 	srv := <-accepted
 	sp.close()
 	srv.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -115,14 +116,14 @@ func TestWGSpare(t *testing.T) {
 	}
 
 	var nilSpare *wgSpare
-	if nilSpare.take(time.Millisecond) != nil {
+	if c3, _ := nilSpare.take(time.Millisecond); c3 != nil {
 		t.Fatal("nil spare")
 	}
 	nilSpare.close()
 
 	// Через dialServerFallback: запасное засчитывается как использованное.
-	sp = tn.preDialWG(dst)
-	if c, err := tn.dialServerFallback(dst, sp); err != nil || c == nil {
+	sp = tn.preDialWG(dst, 0)
+	if c, _, err := tn.dialServerFallback(dst, sp); err != nil || c == nil {
 		t.Fatalf("fallback via spare: %v", err)
 	} else {
 		c.Close()
@@ -132,7 +133,7 @@ func TestWGSpare(t *testing.T) {
 	}
 	// Без сервера — ошибка, а не зависание.
 	none := fbTunnel(t, policy.ModeAuto, nil)
-	if _, err := none.dialServerFallback(dst, nil); err == nil {
+	if _, _, err := none.dialServerFallback(dst, nil); err == nil {
 		t.Fatal("no server → error")
 	}
 }
@@ -145,57 +146,145 @@ func TestMarkViaServerProbe(t *testing.T) {
 	tn := fbTunnel(t, policy.ModeAuto, loopOutbound{ln.Addr().String()})
 	pol := tn.cfg.Policy.Load()
 	in := policy.Input{SNI: "rr1---sn-abc.googlevideo.com"}
+	vdst := netip.MustParseAddrPort("142.250.1.1:443")
 	label := pol.Classify(in)
 	if label.Service == "" {
 		t.Fatalf("label: %+v", label)
 	}
 	k := fbKeyOf("wifi:test", label)
 	clock := &fbClock{t: time.Unix(1_800_000_000, 0)}
-	tn.fb = newAutoFallback(clock.now)
-	tn.fb.Fail(k, "1.1.1.1", "рукопожатие")
-	tn.fb.Fail(k, "2.2.2.2", "рукопожатие")
+	tn.fb = newFallbackMemory(clock.now)
+	tn.fb.Fail(k, "1.1.1.1", "рукопожатие", false)
+	tn.fb.Fail(k, "2.2.2.2", "рукопожатие", false)
 
 	var fc fbConn
-	tn.markViaServer(pol, &in, label, &fc, false)
+	tn.markViaServer(pol, &in, label, &fc, false, vdst)
 	if d := pol.Decide(in, label, policy.TCP, 443); d.Out != policy.OutWG || d.Bypass {
 		t.Fatalf("active fallback → via server, got %+v", d)
 	}
 	in3 := policy.Input{SNI: in.SNI}
-	tn.markViaServerUDP(pol, &in3, label)
+	tn.markViaServerUDP(pol, &in3, label, vdst)
 	if d := pol.Decide(in3, label, policy.UDP, 443); d.Out != policy.OutWG || d.QUIC != policy.QUICAllow {
 		t.Fatalf("QUIC within TTL → via server, got %+v", d)
 	}
 	clock.add(2*time.Minute + time.Second)
-	tn.markViaServer(pol, &in, label, &fc, false) // по DNS: пробу не выдаём
+	tn.markViaServer(pol, &in, label, &fc, false, vdst) // по DNS: пробу не выдаём
 	if fc.probe || in.ViaServer != "" {
 		t.Fatalf("SYN decision after TTL: bypass, no probe yet: %+v %q", fc, in.ViaServer)
 	}
-	tn.markViaServer(pol, &in, label, &fc, true) // по SNI: проба этому соединению
+	tn.markViaServer(pol, &in, label, &fc, true, vdst) // по SNI: проба этому соединению
 	if !fc.probe || in.ViaServer != "" {
 		t.Fatalf("probe for this connection: %+v %q", fc, in.ViaServer)
 	}
-	tn.markViaServer(pol, &in, label, &fc, true) // повторно — проба остаётся за ним
+	tn.markViaServer(pol, &in, label, &fc, true, vdst) // повторно — проба остаётся за ним
 	if d := pol.Decide(in, label, policy.TCP, 443); d.Out != policy.OutDirect || !d.Bypass {
 		t.Fatalf("probe connection must try bypass, got %+v", d)
 	}
 	var other fbConn
 	in2 := policy.Input{SNI: in.SNI}
-	tn.markViaServer(pol, &in2, label, &other, true)
+	tn.markViaServer(pol, &in2, label, &other, true, vdst)
 	if in2.ViaServer == "" || other.probe {
 		t.Fatal("while probing, other connections go via server")
 	}
-	// QUIC после срока — обычное правило (отказ → TCP, где проба).
+	// QUIC, пока идёт проба, — через сервер (решение по TCP-пробе).
 	in3 = policy.Input{SNI: in.SNI}
-	tn.markViaServerUDP(pol, &in3, label)
-	if d := pol.Decide(in3, label, policy.UDP, 443); d.Out != policy.OutDirect || d.QUIC != policy.QUICReject {
-		t.Fatalf("QUIC after TTL → normal reject, got %+v", d)
+	tn.markViaServerUDP(pol, &in3, label, vdst)
+	if d := pol.Decide(in3, label, policy.UDP, 443); d.Out != policy.OutWG {
+		t.Fatalf("QUIC during the probe → via server, got %+v", d)
 	}
 
 	direct := fbTunnel(t, policy.ModeDirect, loopOutbound{ln.Addr().String()})
 	direct.fb = tn.fb
 	in4 := policy.Input{SNI: in.SNI}
-	direct.markViaServer(direct.cfg.Policy.Load(), &in4, label, &fbConn{}, true)
+	direct.markViaServer(direct.cfg.Policy.Load(), &in4, label, &fbConn{}, true, vdst)
 	if in4.ViaServer != "" {
 		t.Fatal("DIRECT mode never goes via server")
+	}
+}
+
+// Отложенный запасной путь: обход ответил раньше — подключение не стартует.
+func TestWGSpareDelayed(t *testing.T) {
+	ln, accepted := listen(t)
+	tn := fbTunnel(t, policy.ModeAuto, loopOutbound{ln.Addr().String()})
+	dst := netip.MustParseAddrPort("142.250.1.1:443")
+	sp := tn.preDialWG(dst, 200*time.Millisecond)
+	sp.close() // обход удался раньше
+	select {
+	case <-accepted:
+		t.Fatal("delayed spare must not dial after close")
+	case <-time.After(400 * time.Millisecond):
+	}
+	sp = tn.preDialWG(dst, 50*time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // обход не ответил — запасной стартовал
+	c, how := sp.take(time.Second)
+	if c == nil {
+		t.Fatalf("delayed spare: %s", how)
+	}
+	c.Close()
+	if tn.cfg.Stats.AutoSpareDials.Load() != 1 {
+		t.Fatal("only the second spare dialed")
+	}
+}
+
+// API (немного узлов): узел после первой неудачи — через сервер сразу (и TCP,
+// и QUIC), соседний — обходом. Видео: узел через сервер не уводим (карантин
+// узлов отдаст приложению другой узел напрямую).
+func TestNodeViaServer(t *testing.T) {
+	ln, _ := listen(t)
+	tn := fbTunnel(t, policy.ModeAuto, loopOutbound{ln.Addr().String()})
+	pol := tn.cfg.Policy.Load()
+	in := policy.Input{SNI: "youtubei.googleapis.com"}
+	label := pol.Classify(in)
+	bad := netip.MustParseAddrPort("142.250.1.1:443")
+	good := netip.MustParseAddrPort("142.250.9.2:443")
+	tn.fbFail(pol, bypassKeyOf("wifi:test", label), bad, "рукопожатие")
+	var fc fbConn
+	tn.markViaServer(pol, &in, label, &fc, false, bad)
+	if d := pol.Decide(in, label, policy.TCP, 443); d.Out != policy.OutWG || fc.via == "" {
+		t.Fatalf("failed api node → via server at once: %+v %q", d, fc.via)
+	}
+	in2 := policy.Input{SNI: in.SNI}
+	tn.markViaServer(pol, &in2, label, &fbConn{}, true, good)
+	if d := pol.Decide(in2, label, policy.TCP, 443); d.Out != policy.OutDirect || !d.Bypass {
+		t.Fatalf("other node stays bypass: %+v", d)
+	}
+	if tn.cfg.Stats.AutoNodeOn.Load() != 1 || tn.cfg.Stats.AutoFallbackOn.Load() != 0 {
+		t.Fatal("node switched, group not yet")
+	}
+
+	vin := policy.Input{SNI: "rr1---sn-abc.googlevideo.com"}
+	vlabel := pol.Classify(vin)
+	vnode := netip.MustParseAddrPort("46.16.230.12:443")
+	tn.fbFail(pol, bypassKeyOf("wifi:test", vlabel), vnode, "зависание D2")
+	tn.markViaServer(pol, &vin, vlabel, &fbConn{}, true, vnode)
+	if d := pol.Decide(vin, vlabel, policy.TCP, 443); d.Out != policy.OutDirect {
+		t.Fatalf("video node is not moved to the server (quarantine handles it): %+v", d)
+	}
+}
+
+type sickOutbound struct{ loopOutbound }
+
+func (sickOutbound) Healthy() bool { return false }
+
+// Место винится только при живом сервере и неизменной сети.
+func TestServerAddrFailed(t *testing.T) {
+	ln, _ := listen(t)
+	tn := fbTunnel(t, policy.ModeAuto, loopOutbound{ln.Addr().String()})
+	if !tn.serverAddrFailed(errors.New("timeout"), "wifi:test") {
+		t.Fatal("healthy server, same network → the address is to blame")
+	}
+	if tn.serverAddrFailed(errWGNotReady, "wifi:test") || tn.serverAddrFailed(context.Canceled, "wifi:test") {
+		t.Fatal("server not ready / canceled is not the address's fault")
+	}
+	if tn.serverAddrFailed(nil, "cell:other") {
+		t.Fatal("network changed meanwhile")
+	}
+	tn.netChangedAt.Store(time.Now().UnixNano())
+	if tn.serverAddrFailed(nil, "wifi:test") {
+		t.Fatal("right after a network change the tunnel is moving")
+	}
+	sick := fbTunnel(t, policy.ModeAuto, sickOutbound{loopOutbound{ln.Addr().String()}})
+	if sick.serverAddrFailed(nil, "wifi:test") {
+		t.Fatal("stale WireGuard handshake — the server, not the address")
 	}
 }

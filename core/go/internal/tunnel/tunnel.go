@@ -68,6 +68,9 @@ type Config struct {
 	// NetKey — ключ текущей сети для кэша стратегий.
 	NetKey func() string
 	Nodes  *nodehealth.Store // здоровье узлов (этап 2); nil — без него
+	// Fallback — память переходов AUTO на сервер (живёт дольше туннеля,
+	// сохраняется на диск); nil — только на время туннеля.
+	Fallback *FallbackMemory
 	// WG — путь «через сервер» (устройство WireGuard) на момент вызова; nil или
 	// вернул nil — сервера нет, соединения с маршрутом OutWG получают отказ.
 	// Функция, а не значение: сервер меняется на ходу без перезапуска туннеля.
@@ -96,6 +99,7 @@ type session struct {
 	flow      relay.Flow
 	reset     atomic.Pointer[string] // причина принудительного обрыва
 	service   atomic.Pointer[string] // id сервиса по последней метке (для сброса по сервису)
+	group     atomic.Pointer[string] // группа сервиса по последней метке
 	viaServer atomic.Bool            // соединение идёт через сервер WireGuard (для ResetServer)
 	abort     func()
 }
@@ -118,9 +122,12 @@ type Tunnel struct {
 	// SniffOff — отладка: не читать первый пакет (A/B-сравнение задержки).
 	SniffOff atomic.Bool
 
-	rejectMu sync.Mutex
-	rejected map[flowKey]flowVerdict // UDP-потоки с принятым решением (QUIC reject/drop)
-	fb       *autoFallback           // AUTO: группы, у которых обход в этой сети не работает
+	rejectMu     sync.Mutex
+	rejected     map[flowKey]flowVerdict // UDP-потоки с принятым решением (QUIC reject/drop)
+	fb           *FallbackMemory         // AUTO: группы, у которых обход в этой сети не работает
+	netChangedAt atomic.Int64            // unix-нано последней смены сети (ResetDirect)
+	rttMu        sync.Mutex
+	connAvg      map[string]time.Duration // типичное время прямого подключения по сетям (порог гонки)
 	// quicRejectAt — время первого отказа QUIC по адресу (замер отката на TCP).
 	quicRejectAt map[netip.Addr]time.Time
 	hopsMu       sync.Mutex
@@ -182,7 +189,10 @@ func Start(cfg Config) (*Tunnel, error) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}, fb: newAutoFallback(nil)}
+	t := &Tunnel{cfg: cfg, s: s, ctx: ctx, cancel: cancel, sessions: map[*session]struct{}{}, rejected: map[flowKey]flowVerdict{}, quicRejectAt: map[netip.Addr]time.Time{}, hopsCache: map[string]*hopEntry{}, nodeBad: map[string]time.Time{}, nodeGood: map[string]nodeGoodEntry{}, lastDeath: map[string]time.Time{}, ttfb: map[string]*ttfbRing{}, deaths: map[string]deathCount{}, ownerSem: make(chan struct{}, ownerSlots), vhosts: map[string]string{}, fb: cfg.Fallback}
+	if t.fb == nil {
+		t.fb = newFallbackMemory(nil)
+	}
 	if cfg.Nodes != nil {
 		t.nodeBase = cfg.Nodes.Stats()
 	}
@@ -283,6 +293,7 @@ func (t *Tunnel) ResetDirect(reason string) (reset, kept int) {
 		s.abort()
 	}
 	t.cfg.Stats.KeptOnNetChange.Add(int64(kept))
+	t.netChangedAt.Store(time.Now().UnixNano())
 	return len(list), kept
 }
 
